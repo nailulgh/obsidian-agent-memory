@@ -1,0 +1,15 @@
+{
+  "name": "obsidian-agent-memory",
+  "version": "2.0.0",
+  "description": "Universal multi-agent shared memory using Obsidian Markdown + zero-dependency MCP server.",
+  "contextFileName": "rules/AGENTS.md",
+  "mcpServers": {
+    "obsidian-agent-memory": {
+      "command": "python3",
+      "args": ["-m", "obsidian_mem.mcp_server"],
+      "env": {
+        "PYTHONPATH": "${extensionPath}/src"
+      }
+    }
+  }
+}

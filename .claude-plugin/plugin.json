@@ -1,0 +1,21 @@
+{
+  "name": "obsidian-agent-memory",
+  "version": "2.0.0",
+  "description": "Universal multi-agent shared memory using Obsidian Markdown + zero-dependency MCP server.",
+  "author": {
+    "name": "Muhammad Nailul Ghufron Majid",
+    "url": "https://github.com/nailulgh"
+  },
+  "repository": "https://github.com/nailulgh/obsidian-agent-memory",
+  "license": "MIT",
+  "skills": "./skills/",
+  "mcpServers": {
+    "obsidian-agent-memory": {
+      "command": "python3",
+      "args": ["-m", "obsidian_mem.mcp_server"],
+      "env": {
+        "PYTHONPATH": "${CLAUDE_PLUGIN_ROOT}/src"
+      }
+    }
+  }
+}

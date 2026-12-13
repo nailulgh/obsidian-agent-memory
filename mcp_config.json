@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "obsidian-agent-memory": {
+      "command": "python3",
+      "args": ["-m", "obsidian_mem.mcp_server"],
+      "env": {
+        "PYTHONPATH": "${PLUGIN_ROOT}/src"
+      }
+    }
+  }
+}

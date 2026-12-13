@@ -1,129 +1,91 @@
-# Antigravity Obsidian Memory 🧠⚡
+# Obsidian Agent Memory (v2.0)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Antigravity Plugin](https://img.shields.io/badge/Antigravity-Plugin-4285F4.svg)](https://antigravity.google)
-[![Obsidian Compatible](https://img.shields.io/badge/Obsidian-Compatible-7C3AED.svg)](https://obsidian.md)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](http://makeapullrequest.com)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python 3.10+ Stdlib](https://img.shields.io/badge/Python-3.10%2B%20Zero--Deps-blue.svg)](src/obsidian_mem)
+[![MCP Ready](https://img.shields.io/badge/MCP-stdio%20server-7C3AED.svg)](src/obsidian_mem/mcp_server.py)
+[![Obsidian Markdown](https://img.shields.io/badge/Obsidian-Markdown%20First-6E56CF.svg)](templates/AI_Memory)
 
-> **Shared Long-Term Memory & Multi-Agent Synchronization Plugin** that turns your local **Obsidian Vault** into a persistent, token-efficient cognitive brain for Google Antigravity (and other local AI coding agents).
+**Universal Multi-Agent Long-Term Memory** that turns any local **Obsidian Vault** into a shared, Markdown-native cognitive brain across **Antigravity, OpenAI Codex, Claude Code, Gemini CLI, GitHub Copilot CLI, Hermes, Cursor, OpenCode**, and any future MCP or `AGENTS.md`-compatible agent.
 
-Inspired by the **[Mem0](https://github.com/mem0ai/mem0)** decision engine protocol and **[CoALA](https://arxiv.org/abs/2309.02427)** Cognitive Architecture for Language Agents.
-
----
-
-## 🌟 Why Antigravity Obsidian Memory?
-
-Modern Large Language Models (LLMs) and AI Agents are **stateless**. Every time you switch folders, close the terminal, or launch a new agent, the AI forgets your preferences, project decisions, and milestones.
-
-### Common Pitfalls:
-* ❌ **Chat History Stuffing:** Feeding full chat transcripts burns thousands of tokens, increases costs, and causes the *"Lost in the Middle"* context degradation problem.
-* ❌ **Proprietary Vector DB Lock-in:** Storing memories in complex external vector databases prevents you from viewing, editing, or owning your data locally in your Markdown notes.
-
-### The Solution:
-`antigravity-obsidian-memory` bridges your human-readable **Obsidian Vault** with your **AI Agents**:
-* 🚀 **Token-Efficient Router (< 40 lines):** Agents read a single Map-of-Content router first, saving >90% tokens by loading only relevant context on demand.
-* 🔄 **Mem0-Style Decision Engine:** Uses structured **ADD**, **UPDATE**, and **NOOP** logic when saving memories (`/save-memory`).
-* 🤝 **Multi-Agent Portability:** Connects Antigravity CLI/IDE, Cursor, Cline, or local LLMs to a shared single source of truth.
-* 🛡️ **Refactor-Resilient:** Uses Obsidian `[[wikilinks]]` and unique `id:` tags, so your memory remains intact even if you move folders or switch laptops.
+> Previously published as `antigravity-obsidian-memory` (`v1.0`). Renamed in `v2.0` to reflect full cross-agent interoperability (GitHub automatically redirects old links).
 
 ---
 
-## 🏗️ Architecture: 4 Cognitive Memory Tiers
+## Why v2.0?
 
-```
-Vault/Atlas/AI_Memory/
-├── 00_MEMORY_ROUTER.md             # [Router / Working Gateway] Rapid lookup under 40 lines
-│
-├── 01_User_Profile/                # [User Scope] Persona, research focus, coding rules
-│   └── Profile_User.md
-│
-├── 02_Projects_Episodic/           # [Session / Episodic Scope] Active tasks, decisions & next steps
-│   └── Project_Alpha.md
-│
-├── 03_Knowledge_Semantic/          # [Semantic Knowledge] Facts, guidelines, target criteria
-│   └── Standards.md
-│
-├── 04_Workflows_Procedural/        # [Procedural Workflows] SOPs, runbooks & Mem0 rules
-│   └── SOP_Memory_Operations.md
-│
-└── templates/                      # [Standard Frontmatter] Reusable YAML schemas
-    └── template_memory_item.md
-```
+| Challenge | How v2.0 Solves It |
+| :--- | :--- |
+| Different agents ignore each other's config dirs | **Multi-manifest + Declarative Adapter Registry** (`~/.agents/skills`, `AGENTS.md`, MCP) |
+| Installing overwrites existing user rules | **Non-destructive managed blocks** (`<!-- BEGIN OBSIDIAN-AGENT-MEMORY -->`) |
+| Multiple agents corrupt Markdown tables | **Atomic writes + file locking + auto-rebuilt router** |
+| Old decisions get confused with new ones | **Current State Snapshot** separated from append-only **Session History** with `agent:` provenance & `supersedes` |
+| Router grows bloated over time | **`archive` tier (`05_Archive/`)** keeps `00_MEMORY_ROUTER.md` compact |
+| External `pip` / `node_modules` install failures | **100% Python 3.10+ standard library (0 external dependencies)** |
 
 ---
 
-## 🚀 Quick Start & Installation
+## Architecture (3 Layers)
 
-### Option 1: Official Antigravity Plugin CLI (Recommended)
-Inside your Antigravity terminal:
+1. **Layer 1 — Obsidian Vault (100% Pure Markdown):**
+   - `00_MEMORY_ROUTER.md` (compact Map of Content)
+   - `01_User_Profile/` · `02_Projects_Episodic/` · `03_Knowledge_Semantic/` · `04_Workflows_Procedural/` · `05_Archive/`
+   - Auto-detects legacy `Atlas/AI_Memory/` (Ideaverse / v1.0) or creates clean `AI_Memory/`.
+2. **Layer 2 — Multi-Agent Adapter Registry:**
+   - Native manifests: `plugin.json` (Antigravity), `.claude-plugin/plugin.json` (Claude Code), `gemini-extension.json` (Gemini CLI), `skills/*/SKILL.md` (Agent Skills standard), `rules/AGENTS.md`.
+   - Built-in adapters: `universal-skills`, `antigravity`, `codex`, `claude-code`, `gemini-cli`, `copilot-cli`, `hermes`, `cursor`, `opencode`, plus `--custom-agent`.
+3. **Layer 3 — Zero-Dependency Engine (`obsidian-mem` CLI + MCP `stdio`):**
+   - Tools: `memory_status`, `memory_router`, `memory_search` (SQLite FTS5 BM25), `memory_read`, `memory_save` (Mem0 ADD/UPDATE/NOOP), `memory_archive`.
+
+---
+
+## Quick Start
+
+### Linux / macOS
 ```bash
-agy plugin install https://github.com/nailulgh/antigravity-obsidian-memory
+git clone https://github.com/nailulgh/obsidian-agent-memory.git
+cd obsidian-agent-memory
+./setup.sh --vault "/path/to/your/obsidian-vault"
 ```
 
-### Option 2: 1-Click Installer for Your Obsidian Vault
-
-#### Windows (PowerShell):
-Open PowerShell in your Obsidian Vault directory and run:
+### Windows (PowerShell)
 ```powershell
-# Clone the repo temporarily or download setup.ps1
-irm https://raw.githubusercontent.com/nailulgh/antigravity-obsidian-memory/main/setup.ps1 | iex
+.\setup.ps1 -VaultPath "C:\path\to\your\obsidian-vault"
 ```
-*(Or clone this repository and execute `./setup.ps1 -VaultPath "C:\path\to\your\vault"`)*
 
-#### macOS / Linux:
+### Connect a Future / Custom Agent
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nailulgh/antigravity-obsidian-memory/main/setup.sh | bash
+obsidian-mem install \
+  --custom-agent my-agent \
+  --custom-rules ~/.my-agent/AGENTS.md \
+  --custom-skills ~/.my-agent/skills \
+  --custom-mcp-json ~/.my-agent/mcp.json
 ```
 
 ---
 
-## 🎮 How to Use
+## Everyday CLI Commands
 
-### 1. Starting a New Session
-Simply prompt your agent in any workspace:
-> *"Continue working on Project Alpha based on the latest memory state."*
-
-The agent checks `00_MEMORY_ROUTER.md`, finds the relevant project note, and resumes without you needing to re-explain anything.
-
-### 2. Saving State at the End of a Session (`/save-memory`)
-When you are done with a task or discussion, just type:
-```text
-/save-memory
+```bash
+obsidian-mem status
+obsidian-mem router
+obsidian-mem search "database migration"
+obsidian-mem read project-alpha
+obsidian-mem save --project-id project-alpha --agent codex --summary "Added FTS5 search" --decision "Use stdlib sqlite3"
+obsidian-mem archive project-old --reason completed
+obsidian-mem doctor
+obsidian-mem uninstall --agents auto
 ```
-*(or type: "simpan memori sesi ini" / "save our progress to memory")*
-
-**What happens automatically:**
-1. AI identifies the active project.
-2. Extracts atomic facts, decisions, and files changed.
-3. Applies Mem0 decision logic (**ADD** new file or **UPDATE** existing project checklist).
-4. Updates the summary line in `00_MEMORY_ROUTER.md`.
-5. Returns a concise confirmation report.
 
 ---
 
-## 📱 Mobile & Cloud Sync (Syncthing / GitHub)
+## Running Tests
 
-Because this plugin stores all data as pure Markdown notes:
-* **Obsidian Mobile (Android / iOS):** Reads and renders all memory files seamlessly.
-* **Sync Engines (Syncthing, Git, iCloud):** Memory stays synced across all your laptops and mobile devices without proprietary databases.
-
----
-
-## 🤝 Contributing
-
-Contributions, issues, and feature requests are welcome!
-Feel free to check [issues page](https://github.com/nailulgh/antigravity-obsidian-memory/issues).
-
-1. Fork the Project
-2. Create your Feature Branch (`git checkout -b feature/AmazingFeature`)
-3. Commit your Changes (`git commit -m 'Add some AmazingFeature'`)
-4. Push to the Branch (`git push origin feature/AmazingFeature`)
-5. Open a Pull Request
+```bash
+python3 -m unittest discover -s tests -v
+```
 
 ---
 
-## 📄 License
+## License
 
-Distributed under the **MIT License**. See `LICENSE` for more information.
-
-Developed with ❤️ by **[Muhammad Nailul Ghufron Majid](https://github.com/nailul)**.
+MIT License — Muhammad Nailul Ghufron Majid.

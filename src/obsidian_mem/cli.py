@@ -1,0 +1,287 @@
+"""Unified CLI for obsidian-agent-memory v2.0."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from . import APP_NAME, __version__
+from .adapters import (
+    AgentAdapter,
+    build_agent_registry,
+    detect_agents,
+    install_adapter,
+    install_cli_shim,
+    render_managed_rule,
+    uninstall_adapter,
+)
+from .core import MemoryStore, load_config, save_config
+from .mcp_server import serve_stdio
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _emit(data: Any, as_json: bool = False) -> None:
+    if isinstance(data, str) and not as_json:
+        print(data)
+        return
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def _resolve_target_agents(requested: str | None) -> list[str]:
+    registry = build_agent_registry()
+    if not requested or requested == "auto":
+        return detect_agents()
+    if requested == "all":
+        return list(registry.keys())
+    names = [n.strip() for n in requested.split(",") if n.strip()]
+    unknown = [n for n in names if n not in registry]
+    if unknown:
+        raise ValueError(f"Unknown agent(s): {', '.join(unknown)}. Valid: {', '.join(registry)}")
+    return names
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
+    template_dir = _repo_root() / "templates" / "AI_Memory"
+    res = store.init(template_dir=template_dir)
+    _emit(res, as_json=True)
+    return 0
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    repo_root = _repo_root()
+    store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
+    if args.init_vault or not store.memory_dir.exists():
+        store.init(template_dir=repo_root / "templates" / "AI_Memory")
+
+    cfg = load_config()
+    cfg["vault_path"] = str(store.vault_path)
+    cfg["memory_dir"] = str(store.memory_dir)
+    cfg["memory_subdir"] = str(store.memory_dir.relative_to(store.vault_path)) if store.memory_dir.is_relative_to(store.vault_path) else ""
+    cfg["repo_root"] = str(repo_root)
+    save_config(cfg)
+
+    sop_path = store.memory_dir / "04_Workflows_Procedural" / "SOP_Memory_Operations.md"
+    rule_block = render_managed_rule(store.memory_dir, store.router_path, sop_path)
+    registry = build_agent_registry()
+    targets = _resolve_target_agents(args.agents)
+
+    results: list[dict[str, Any]] = []
+    for name in targets:
+        results.append(
+            install_adapter(
+                registry[name],
+                repo_root=repo_root,
+                memory_dir=store.memory_dir,
+                rule_block=rule_block,
+                register_mcp=not args.no_mcp,
+            )
+        )
+
+    if args.custom_agent:
+        custom = AgentAdapter(
+            name=args.custom_agent,
+            display_name=f"Custom ({args.custom_agent})",
+            rules_file=Path(args.custom_rules).expanduser() if args.custom_rules else None,
+            skills_dir=Path(args.custom_skills).expanduser() if args.custom_skills else None,
+            mcp_json_file=Path(args.custom_mcp_json).expanduser() if args.custom_mcp_json else None,
+            mcp_json_key=args.custom_mcp_key,
+        )
+        results.append(
+            install_adapter(
+                custom,
+                repo_root=repo_root,
+                memory_dir=store.memory_dir,
+                rule_block=rule_block,
+                register_mcp=not args.no_mcp,
+            )
+        )
+
+    shim = None
+    if not args.no_cli_shim:
+        shim = str(install_cli_shim(repo_root))
+
+    _emit(
+        {
+            "version": __version__,
+            "vault_path": str(store.vault_path),
+            "memory_dir": str(store.memory_dir),
+            "cli_shim": shim,
+            "agents": results,
+        },
+        as_json=True,
+    )
+    return 0
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    repo_root = _repo_root()
+    registry = build_agent_registry()
+    targets = _resolve_target_agents(args.agents)
+    results = [uninstall_adapter(registry[name], repo_root) for name in targets]
+    _emit({"uninstalled": results}, as_json=True)
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
+    info = store.status()
+    info["detected_agents"] = detect_agents()
+    info["version"] = __version__
+    _emit(info, as_json=True)
+    return 0
+
+
+def cmd_router(args: argparse.Namespace) -> int:
+    store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
+    if args.rebuild:
+        store.rebuild_router()
+    _emit(store.read_router(), as_json=False)
+    return 0
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
+    res = store.search(args.query, limit=args.limit, include_archive=args.include_archive)
+    _emit(res, as_json=True)
+    return 0
+
+
+def cmd_read(args: argparse.Namespace) -> int:
+    store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
+    res = store.read(args.identifier)
+    _emit(res if args.json else res["content"], as_json=args.json)
+    return 0
+
+
+def cmd_save(args: argparse.Namespace) -> int:
+    store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
+    res = store.save(
+        project_id=args.project_id,
+        title=args.title,
+        summary=args.summary,
+        agent=args.agent,
+        current_state=args.current_state,
+        decisions=args.decision,
+        supersedes=args.supersedes,
+        next_steps=args.next_step,
+        files_changed=args.file,
+        status=args.status,
+        tier=args.tier,
+        tags=args.tag,
+    )
+    _emit(res, as_json=True)
+    return 0
+
+
+def cmd_archive(args: argparse.Namespace) -> int:
+    store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
+    res = store.archive(args.identifier, reason=args.reason)
+    _emit(res, as_json=True)
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
+    report = store.doctor()
+    report["detected_agents"] = detect_agents()
+    report["version"] = __version__
+    _emit(report, as_json=True)
+    return 0 if report["ok"] else 1
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    return serve_stdio(vault_path=args.vault, memory_subdir=args.memory_dir)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="obsidian-mem", description=f"{APP_NAME} v{__version__}")
+    parser.add_argument("--vault", help="Path to Obsidian vault root.")
+    parser.add_argument("--memory-dir", help="Relative subfolder inside vault (e.g. AI_Memory or Atlas/AI_Memory).")
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="Initialize memory folder layout in an Obsidian vault.")
+    p_init.set_defaults(func=cmd_init)
+
+    p_install = sub.add_parser("install", help="Install rules, skills, CLI shim, and MCP config across agents.")
+    p_install.add_argument("--agents", default="auto", help="auto | all | comma-separated agent names.")
+    p_install.add_argument("--init-vault", action="store_true", help="Initialize starter files if missing.")
+    p_install.add_argument("--no-mcp", action="store_true", help="Skip MCP server registration.")
+    p_install.add_argument("--no-cli-shim", action="store_true", help="Skip ~/.local/bin/obsidian-mem shim.")
+    p_install.add_argument("--custom-agent", help="Custom agent name for future/unsupported tools.")
+    p_install.add_argument("--custom-rules", help="Rules markdown path for --custom-agent.")
+    p_install.add_argument("--custom-skills", help="Skills directory path for --custom-agent.")
+    p_install.add_argument("--custom-mcp-json", help="MCP JSON config path for --custom-agent.")
+    p_install.add_argument("--custom-mcp-key", default="mcpServers", help="Top-level key in custom MCP JSON.")
+    p_install.set_defaults(func=cmd_install)
+
+    p_un = sub.add_parser("uninstall", help="Remove managed blocks, installed skills, and MCP entries.")
+    p_un.add_argument("--agents", default="auto", help="auto | all | comma-separated agent names.")
+    p_un.set_defaults(func=cmd_uninstall)
+
+    p_status = sub.add_parser("status", help="Show vault and detected agent status.")
+    p_status.set_defaults(func=cmd_status)
+
+    p_router = sub.add_parser("router", help="Print (or rebuild) 00_MEMORY_ROUTER.md.")
+    p_router.add_argument("--rebuild", action="store_true", help="Regenerate router from YAML frontmatter.")
+    p_router.set_defaults(func=cmd_router)
+
+    p_search = sub.add_parser("search", help="Search memory notes with SQLite FTS5.")
+    p_search.add_argument("query")
+    p_search.add_argument("--limit", type=int, default=8)
+    p_search.add_argument("--include-archive", action="store_true")
+    p_search.set_defaults(func=cmd_search)
+
+    p_read = sub.add_parser("read", help="Read a memory note by id or filename.")
+    p_read.add_argument("identifier")
+    p_read.add_argument("--json", action="store_true")
+    p_read.set_defaults(func=cmd_read)
+
+    p_save = sub.add_parser("save", help="Save/update a memory note (ADD/UPDATE/NOOP).")
+    p_save.add_argument("--project-id", required=True)
+    p_save.add_argument("--title")
+    p_save.add_argument("--summary", required=True)
+    p_save.add_argument("--agent", default="cli")
+    p_save.add_argument("--current-state")
+    p_save.add_argument("--decision", action="append", default=[])
+    p_save.add_argument("--supersedes", action="append", default=[])
+    p_save.add_argument("--next-step", action="append", default=[])
+    p_save.add_argument("--file", action="append", default=[])
+    p_save.add_argument("--status", default="active")
+    p_save.add_argument("--tier", choices=["profile", "episodic", "semantic", "procedural"], default="episodic")
+    p_save.add_argument("--tag", action="append", default=[])
+    p_save.set_defaults(func=cmd_save)
+
+    p_arch = sub.add_parser("archive", help="Archive a note into 05_Archive/.")
+    p_arch.add_argument("identifier")
+    p_arch.add_argument("--reason", default="completed")
+    p_arch.set_defaults(func=cmd_archive)
+
+    p_doc = sub.add_parser("doctor", help="Validate vault health, duplicate IDs, and hardcoded paths.")
+    p_doc.set_defaults(func=cmd_doctor)
+
+    p_mcp = sub.add_parser("mcp", help="Run the zero-dependency MCP server over stdio.")
+    p_mcp.set_defaults(func=cmd_mcp)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

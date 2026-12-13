@@ -1,24 +1,29 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
-  "name": "antigravity-obsidian-memory",
-  "displayName": "Antigravity Obsidian Memory",
-  "description": "Shared Long-Term Memory & Synchronization Plugin for AI Agents using Obsidian as central cognitive knowledge base (Mem0 & CoALA architecture).",
-  "version": "1.0.0",
+  "name": "obsidian-agent-memory",
+  "displayName": "Obsidian Agent Memory",
+  "description": "Universal multi-agent long-term memory plugin turning any Obsidian vault into a shared, Markdown-native cognitive brain (CLI + zero-dependency MCP Server + Agent Skills).",
+  "version": "2.0.0",
   "author": "Muhammad Nailul Ghufron Majid",
   "license": "MIT",
-  "homepage": "https://github.com/nailulgh/antigravity-obsidian-memory",
+  "homepage": "https://github.com/nailulgh/obsidian-agent-memory",
   "repository": {
     "type": "git",
-    "url": "https://github.com/nailulgh/antigravity-obsidian-memory.git"
+    "url": "https://github.com/nailulgh/obsidian-agent-memory.git"
   },
   "keywords": [
-    "antigravity",
     "obsidian",
-    "long-term-memory",
     "ai-agent",
-    "mem0",
-    "cognitive-architecture",
     "multi-agent",
-    "knowledge-base"
+    "mcp",
+    "long-term-memory",
+    "agent-skills",
+    "agents-md",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "copilot",
+    "hermes",
+    "mem0"
   ]
 }
