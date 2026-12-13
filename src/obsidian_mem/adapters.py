@@ -227,21 +227,60 @@ def _toml_escape(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
+TOML_MANAGED_BEGIN = "# BEGIN OBSIDIAN-AGENT-MEMORY"
+TOML_MANAGED_END = "# END OBSIDIAN-AGENT-MEMORY"
+
+
 def upsert_mcp_toml(config_path: Path, repo_root: Path, memory_dir: Path, python_bin: str | None = None) -> str:
     """Safely insert/update [mcp_servers.obsidian-agent-memory] block in Codex config.toml."""
     entry = _mcp_server_entry(repo_root, memory_dir, python_bin=python_bin)
     header = f"[mcp_servers.{APP_NAME}]"
     env_header = f"[mcp_servers.{APP_NAME}.env]"
     block = (
-        f"{MANAGED_BEGIN}\n"
+        f"{TOML_MANAGED_BEGIN}\n"
         f"{header}\n"
         f'command = "{_toml_escape(entry["command"])}"\n'
         f'args = [{", ".join(json.dumps(a) for a in entry["args"])}]\n'
         f"{env_header}\n"
         + "".join(f'{k} = "{_toml_escape(v)}"\n' for k, v in entry["env"].items())
-        + f"{MANAGED_END}\n"
+        + f"{TOML_MANAGED_END}\n"
     )
-    return upsert_managed_block(config_path, block)
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    if not config_path.exists():
+        atomic_write_text(config_path, block)
+        return "created"
+    existing = config_path.read_text(encoding="utf-8", errors="replace")
+    pattern = re.compile(
+        re.escape(TOML_MANAGED_BEGIN) + r".*?" + re.escape(TOML_MANAGED_END) + r"\n?",
+        re.DOTALL,
+    )
+    if pattern.search(existing):
+        updated = pattern.sub(block, existing, count=1)
+        if updated == existing:
+            return "unchanged"
+        atomic_write_text(config_path, updated)
+        return "updated"
+    sep = "\n\n" if existing.strip() else ""
+    atomic_write_text(config_path, existing.rstrip() + sep + block)
+    return "appended"
+
+
+def remove_mcp_toml(config_path: Path) -> str:
+    if not config_path.exists():
+        return "missing"
+    existing = config_path.read_text(encoding="utf-8", errors="replace")
+    pattern = re.compile(
+        r"\n*" + re.escape(TOML_MANAGED_BEGIN) + r".*?" + re.escape(TOML_MANAGED_END) + r"\n?",
+        re.DOTALL,
+    )
+    if not pattern.search(existing):
+        return "not_present"
+    updated = pattern.sub("\n", existing, count=1).strip()
+    if not updated:
+        config_path.unlink()
+        return "deleted_empty_file"
+    atomic_write_text(config_path, updated + "\n")
+    return "removed"
 
 
 def copy_skills(source_skills_dir: Path, target_skills_dir: Path) -> list[str]:
@@ -328,7 +367,7 @@ def uninstall_adapter(adapter: AgentAdapter, repo_root: Path) -> dict[str, Any]:
     if adapter.mcp_toml_file:
         result["actions"]["mcp"] = {
             "path": str(adapter.mcp_toml_file),
-            "status": remove_managed_block(adapter.mcp_toml_file),
+            "status": remove_mcp_toml(adapter.mcp_toml_file),
         }
     return result
 
