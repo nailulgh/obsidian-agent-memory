@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+*.sqlite3
+.obsidian-mem.lock
+.DS_Store
+desktop.ini
