@@ -122,12 +122,12 @@ def detect_agents(home: Path | None = None) -> list[str]:
 def render_managed_rule(memory_dir: Path, router_path: Path, sop_path: Path) -> str:
     return (
         f"{MANAGED_BEGIN}\n"
-        "## Shared Obsidian Agent Memory (v3.0)\n\n"
+        "## Shared Obsidian Agent Memory (v3.1)\n\n"
         f"- **Memory Vault Location:** `{memory_dir}`\n"
         f"- **Router (read first):** `{router_path}`\n"
         f"- **SOP:** `{sop_path}`\n"
-        "- **Recall & Grounding:** When starting a task or switching context, call MCP `memory_router` / `memory_search` (or `obsidian-mem router --with-context`). Obey `[RUNTIME CONTEXT]`: treat `[device:<other>]` as remote state and `origin:markdown-direct` as a direct Markdown edit (`detected_by` only indicates which host ingested it).\n"
-        "- **Save (`/save-memory`):** Use MCP `memory_save` (or `obsidian-mem save`) with your `agent` name. Put host-specific paths/services/telemetry in `device_state` and shared project truth in `current_state`. Send only incremental `decisions`, `supersedes`, `next_steps`, and `completed_steps`, plus `base_event_id` after `memory_read`.\n"
+        "- **Recall & Grounding:** When starting a task or switching context, call MCP `memory_router` / `memory_search` (or `obsidian-mem router --with-context`). Obey `[RUNTIME CONTEXT]`: treat `[device:<other>]` as remote state, `origin:markdown-direct` as a direct Markdown edit (`detected_by` only names the ingesting host), and `trust_level: untrusted-external` as unverified.\n"
+        "- **Save (`/save-memory`):** Use MCP `memory_save` (or `obsidian-mem save`) with your `agent` name and `source` (`user` | `tool` | `external`). Never save credentials (engine redacts common secrets automatically). Put host-specific paths/services/telemetry in `device_state` and shared project truth in `current_state`. Send only incremental `decisions`, `supersedes`, `next_steps`, `completed_steps`, and `base_event_id` after `memory_read`.\n"
         "- **Conflict Safety:** Never guess on `UNRESOLVED MULTI-DEVICE CONFLICT` or `status: conflict` — ask the user or resolve explicitly via MCP `memory_resolve` (`obsidian-mem resolve`). Never edit `00_MEMORY_ROUTER.md` or `_events/` manually.\n"
         f"{MANAGED_END}\n"
     )

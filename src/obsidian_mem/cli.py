@@ -211,6 +211,7 @@ def cmd_save(args: argparse.Namespace) -> int:
         current_state=args.current_state,
         device_state=args.device_state,
         fact_type=args.fact_type,
+        source=args.source,
         decisions=args.decision,
         supersedes=args.supersedes,
         next_steps=args.next_step,
@@ -254,6 +255,28 @@ def cmd_migrate(args: argparse.Namespace) -> int:
     res = store.migrate(dry_run=args.dry_run)
     _emit(res, as_json=True)
     return 0
+
+
+def cmd_compact(args: argparse.Namespace) -> int:
+    store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
+    res = store.compact(older_than_months=args.older_than_months, dry_run=args.dry_run)
+    _emit(res, as_json=True)
+    return 0
+
+
+def cmd_serve_http(args: argparse.Namespace) -> int:
+    from .http_server import DEFAULT_ALLOW_CIDRS, serve_http
+
+    cidrs = args.allow_cidr if args.allow_cidr else list(DEFAULT_ALLOW_CIDRS)
+    return serve_http(
+        host=args.host,
+        port=args.port,
+        vault_path=args.vault,
+        memory_subdir=args.memory_dir,
+        allow_cidrs=cidrs,
+        allow_archive=args.allow_http_archive,
+        allow_insecure_no_auth=args.insecure_no_auth,
+    )
 
 
 def cmd_archive(args: argparse.Namespace) -> int:
@@ -339,6 +362,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_save.add_argument("--current-state", help="Global truth snapshot (omitting preserves previous global state).")
     p_save.add_argument("--device-state", help="Local state snapshot scoped strictly to this host.")
     p_save.add_argument("--fact-type", choices=["decision", "state", "telemetry"], default="state")
+    p_save.add_argument("--source", choices=["user", "tool", "external", "web"], default="tool", help="Trust tier for this memory update.")
     p_save.add_argument("--decision", action="append", default=[])
     p_save.add_argument("--supersedes", action="append", default=[])
     p_save.add_argument("--next-step", action="append", default=[])
@@ -368,6 +392,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_mig = sub.add_parser("migrate", help="Non-destructively wrap legacy notes and emit GENESIS events.")
     p_mig.add_argument("--dry-run", action="store_true")
     p_mig.set_defaults(func=cmd_migrate)
+
+    p_cmp = sub.add_parser("compact", help="Compact old JSONL shards owned by THIS device into archive/*.jsonl.gz.")
+    p_cmp.add_argument("--older-than-months", type=int, default=12)
+    p_cmp.add_argument("--dry-run", action="store_true")
+    p_cmp.set_defaults(func=cmd_compact)
+
+    p_srv = sub.add_parser("serve-http", help="Run zero-dependency HTTP/MCP/OpenAPI 3.1 gateway with CIDR guard & dual-scope auth.")
+    p_srv.add_argument("--host", default="0.0.0.0")
+    p_srv.add_argument("--port", type=int, default=8787)
+    p_srv.add_argument("--allow-cidr", action="append", default=[], help="Allowed client CIDR (defaults to loopback + Tailscale + private Docker).")
+    p_srv.add_argument("--allow-http-archive", action="store_true", help="Allow memory_archive over HTTP (disabled by default).")
+    p_srv.add_argument("--insecure-no-auth", action="store_true", help="Disable Bearer token requirement (testing only).")
+    p_srv.set_defaults(func=cmd_serve_http)
 
     p_arch = sub.add_parser("archive", help="Archive a note into 05_Archive/ via causal event.")
     p_arch.add_argument("identifier")

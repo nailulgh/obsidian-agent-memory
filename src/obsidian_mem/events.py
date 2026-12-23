@@ -68,12 +68,25 @@ def make_event_id(hlc: str, origin: str, project_id: str, edit_fingerprint: str 
     return f"evt_{wall_ms}_{logical:04x}_{tag}_{suffix}"
 
 
+def normalize_source(source: str | None, op: str = "UPSERT") -> str:
+    if op == "HUMAN_EDIT":
+        return "human-obsidian"
+    raw = str(source or "tool").strip().lower()
+    if raw == "web":
+        return "external"
+    if raw in ("user", "tool", "human-obsidian", "external"):
+        return raw
+    raise ValueError(f"Invalid source '{source}'. Expected one of: user, tool, human-obsidian, external, web.")
+
+
 def _event_provenance_label(evt: dict[str, Any]) -> str:
     if evt.get("origin") == "markdown-direct":
         det = evt.get("detected_by") or "unknown"
         return f"origin:markdown-direct (detected_by:{det})"
     dev = evt.get("device_id") or "unknown-device"
-    return f"device:{dev}"
+    via = evt.get("via_gateway")
+    base = f"device:{dev}"
+    return f"{base} via gateway:{via}" if via else base
 
 
 class EventLog:
@@ -275,7 +288,10 @@ def _match_item_index(items: list[dict[str, Any]], needle: str) -> int | None:
 
 def _is_global_state_event(evt: dict[str, Any]) -> bool:
     op = str(evt.get("op", ""))
-    if op in ("RESOLVE", "ARCHIVE"):
+    src = normalize_source(evt.get("source"), op=op)
+    if src == "external":
+        return False
+    if op in ("RESOLVE", "ARCHIVE", "CHECKPOINT"):
         return True
     if evt.get("current_state") is not None:
         return True
@@ -337,6 +353,7 @@ def reduce_project_events(raw_events: list[dict[str, Any]]) -> dict[str, Any]:
     superseded_decisions: list[dict[str, Any]] = []
     open_steps: list[dict[str, Any]] = []
     device_states: dict[str, dict[str, Any]] = {}
+    unverified_notes: list[dict[str, Any]] = []
     event_log_entries: list[dict[str, Any]] = []
 
     def _add_unique_str(lst: list[str], val: str) -> None:
@@ -359,6 +376,7 @@ def reduce_project_events(raw_events: list[dict[str, Any]]) -> dict[str, Any]:
         eid = str(evt["event_id"])
         op = str(evt.get("op", "UPSERT"))
         origin = str(evt.get("origin", "engine"))
+        source = normalize_source(evt.get("source"), op=op)
         dev_id = evt.get("device_id")
         det_by = evt.get("detected_by")
 
@@ -370,7 +388,9 @@ def reduce_project_events(raw_events: list[dict[str, Any]]) -> dict[str, Any]:
             tier = str(evt["tier"])
         if evt.get("title"):
             title = str(evt["title"]).strip()
-        if evt.get("summary") is not None and str(evt.get("summary")).strip():
+        if source != "external" and evt.get("summary") is not None and str(evt.get("summary")).strip():
+            summary = str(evt["summary"]).strip()
+        elif not summary and evt.get("summary") is not None and str(evt.get("summary")).strip():
             summary = str(evt["summary"]).strip()
         if op == "ARCHIVE" and evt.get("archive_reason"):
             archive_reason = str(evt["archive_reason"])
@@ -379,6 +399,59 @@ def reduce_project_events(raw_events: list[dict[str, Any]]) -> dict[str, Any]:
             _add_unique_str(tags, str(t))
         for rf in evt.get("related_files_add") or []:
             _add_unique_str(related_files, str(rf))
+
+        if op == "CHECKPOINT":
+            snap = evt.get("checkpoint") or {}
+            if snap.get("canonical_filename") and not canonical_filename:
+                canonical_filename = str(snap["canonical_filename"])
+            for d in snap.get("active_decisions") or []:
+                norm = _norm_text(d["text"])
+                if not any(_norm_text(x["text"]) == norm for x in active_decisions):
+                    active_decisions.append(dict(d))
+            for s in snap.get("superseded_decisions") or []:
+                norm = _norm_text(s["text"])
+                if not any(_norm_text(x["text"]) == norm for x in superseded_decisions):
+                    superseded_decisions.append(dict(s))
+            for st in snap.get("open_steps") or []:
+                norm = _norm_text(st["text"])
+                if not any(_norm_text(x["text"]) == norm for x in open_steps):
+                    open_steps.append(dict(st))
+            for ds_id, ds_val in (snap.get("device_states") or {}).items():
+                prev_ds = device_states.get(ds_id)
+                if prev_ds is None or parse_hlc(str(ds_val.get("hlc", ""))) >= parse_hlc(str(prev_ds["hlc"])):
+                    device_states[ds_id] = dict(ds_val)
+            for uv in snap.get("unverified_notes") or []:
+                norm = _norm_text(uv.get("text", ""))
+                if norm and not any(_norm_text(x.get("text", "")) == norm for x in unverified_notes):
+                    unverified_notes.append(dict(uv))
+            continue
+
+        # Hard Trust Gate: untrusted external/web claims never mutate active decisions or global state
+        if source == "external":
+            claim_texts: list[str] = []
+            if evt.get("current_state"):
+                claim_texts.append(str(evt["current_state"]).strip())
+            for dec_text in evt.get("decisions_add") or []:
+                if str(dec_text).strip():
+                    claim_texts.append(str(dec_text).strip())
+            if not claim_texts and evt.get("summary"):
+                claim_texts.append(str(evt["summary"]).strip())
+            for txt in claim_texts:
+                norm = _norm_text(txt)
+                if norm and not any(_norm_text(x["text"]) == norm for x in unverified_notes):
+                    unverified_notes.append(
+                        {
+                            "text": txt,
+                            "ts": ts,
+                            "event_id": eid,
+                            "source": source,
+                            "agent": str(evt.get("agent", "unknown-agent")),
+                            "device_id": dev_id,
+                            "via_gateway": evt.get("via_gateway"),
+                        }
+                    )
+            event_log_entries.append(evt)
+            continue
 
         # Bi-temporal supersedes: retire matching active decisions BEFORE adding new ones
         for sup_text in evt.get("supersedes") or []:
@@ -467,9 +540,10 @@ def reduce_project_events(raw_events: list[dict[str, Any]]) -> dict[str, Any]:
                         "event_id": eid,
                         "origin": origin,
                         "detected_by": det_by,
+                        "via_gateway": evt.get("via_gateway"),
                     }
 
-        if op != "GENESIS":
+        if op not in ("GENESIS", "CHECKPOINT"):
             event_log_entries.append(evt)
 
     # Global state & N-way conflict detection across maximal concurrent state-setting events
@@ -591,6 +665,7 @@ def reduce_project_events(raw_events: list[dict[str, Any]]) -> dict[str, Any]:
         "superseded_decisions": superseded_decisions,
         "open_steps": open_steps,
         "device_states": dict(sorted(device_states.items())),
+        "unverified_notes": unverified_notes,
         "event_log_entries": event_log_entries,
         "heads": heads,
         "max_hlc": max_hlc,

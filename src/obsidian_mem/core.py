@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as _dt
+import gzip
 import hashlib
 import json
 import os
@@ -40,8 +41,10 @@ from .events import (
     _norm_text,
     compute_edit_fingerprint,
     make_event_id,
+    normalize_source,
     reduce_project_events,
 )
+from .security import redact_list, redact_secrets
 
 
 TIER_DIRS = {
@@ -59,6 +62,7 @@ QUARANTINE_DIRNAME = ".quarantine_resolved"
 
 CURRENT_STATE_HEADER = "## Current State & Active Decisions"
 DEVICE_STATES_HEADER = "## Device States"
+UNVERIFIED_EXTERNAL_HEADER = "### Unverified External Notes (Verify Before Trusting)"
 SESSION_LOG_HEADER = "## Session History"
 V3_LOG_MARKER = "<!-- ai-memory:v3-log -->"
 HEADS_MARKER_RE = re.compile(r"<!--\s*ai-memory:heads\s+([^>]*?)\s*-->")
@@ -351,6 +355,7 @@ def _parse_state_block(block_text: str) -> dict[str, Any]:
     current_state_lines: list[str] = []
     decisions: list[str] = []
     next_steps: list[str] = []
+    unverified_notes: list[str] = []
     mode = "state"
     for ln in global_section.splitlines():
         stripped = ln.strip()
@@ -360,10 +365,15 @@ def _parse_state_block(block_text: str) -> dict[str, Any]:
         if re.match(r"^###\s+Next Steps\s*$", stripped, re.IGNORECASE):
             mode = "steps"
             continue
+        if re.match(r"^###\s+Unverified External Notes", stripped, re.IGNORECASE):
+            mode = "unverified"
+            continue
         if mode == "state":
             current_state_lines.append(ln)
         elif mode == "decisions" and stripped.startswith("- "):
             decisions.append(stripped[2:].strip())
+        elif mode == "unverified" and stripped.startswith("- "):
+            unverified_notes.append(stripped[2:].strip())
         elif mode == "steps":
             m = re.match(r"^-\s+\[\s\]\s+(.*)$", stripped)
             if m:
@@ -402,6 +412,7 @@ def _parse_state_block(block_text: str) -> dict[str, Any]:
         "current_state": "\n".join(current_state_lines).strip(),
         "decisions": decisions,
         "next_steps": next_steps,
+        "unverified_notes": unverified_notes,
         "device_blocks": device_blocks,
     }
 
@@ -530,6 +541,13 @@ def _render_state_slot(state: dict[str, Any]) -> str:
         for s in open_steps:
             lines.append(f"- [ ] {s['text']}")
 
+    unverified_notes = state.get("unverified_notes") or []
+    if unverified_notes:
+        lines.append("")
+        lines.append(UNVERIFIED_EXTERNAL_HEADER)
+        for u in unverified_notes:
+            lines.append(f"- `[UNTRUSTED:external · {u.get('ts', '-')}]` {u['text']}")
+
     device_states = state.get("device_states") or {}
     if device_states:
         lines.append("")
@@ -541,6 +559,8 @@ def _render_state_slot(state: dict[str, Any]) -> str:
             agent = ds.get("agent") or "unknown-agent"
             ft = ds.get("fact_type") or "state"
             meta_bits = [role, f"observed {ts}", f"agent:{agent}"]
+            if ds.get("via_gateway"):
+                meta_bits.append(f"via gateway:{ds['via_gateway']}")
             if ft != "state":
                 meta_bits.append(f"type:{ft}")
             lines.append("")
@@ -555,6 +575,7 @@ def _format_event_log_entry(evt: dict[str, Any], superseded_for_evt: list[dict[s
     ts = str(evt.get("ts") or hlc_to_iso_utc(str(evt.get("hlc", ""))))
     short_evt = str(evt.get("event_id", ""))[-8:]
     op = str(evt.get("op", "UPSERT"))
+    source = str(evt.get("source") or ("human-obsidian" if op == "HUMAN_EDIT" else "tool"))
     if evt.get("origin") == "markdown-direct":
         dets = evt.get("detected_by_all") or ([evt.get("detected_by")] if evt.get("detected_by") else [])
         det_str = ",".join(d for d in dets if d) or "unknown"
@@ -562,7 +583,9 @@ def _format_event_log_entry(evt: dict[str, Any], superseded_for_evt: list[dict[s
     else:
         dev = evt.get("device_id") or "unknown-device"
         agent = evt.get("agent") or "unknown-agent"
-        header = f"### {ts} (`device:{dev}` · `agent:{agent}` · `evt:{short_evt}`)"
+        via = f" · `via:gateway:{evt['via_gateway']}`" if evt.get("via_gateway") else ""
+        src_tag = f" · `source:{source}`" if source in ("user", "external") else ""
+        header = f"### {ts} (`device:{dev}` · `agent:{agent}`{via}{src_tag} · `evt:{short_evt}`)"
 
     lines = [header]
     if op not in ("UPSERT",):
@@ -757,10 +780,15 @@ class MemoryStore:
                 rel_path TEXT PRIMARY KEY,
                 vault_key TEXT,
                 mtime_ns INTEGER,
-                sha256 TEXT
+                sha256 TEXT,
+                size INTEGER DEFAULT -1
             )
             """
         )
+        try:
+            conn.execute("ALTER TABLE memory_meta ADD COLUMN size INTEGER DEFAULT -1")
+        except sqlite3.OperationalError:
+            pass
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS projection_state (
@@ -1080,9 +1108,17 @@ class MemoryStore:
         if not any([state_changed, added_decs, removed_decs, added_steps, done_steps, changed_dev_target]):
             return None
 
+        # Pre-write secret redaction gate on promoted manual Markdown edits
+        new_state_safe, _ = redact_secrets(new_state_raw if state_changed else None)
+        added_decs, _ = redact_list(added_decs)
+        removed_decs, _ = redact_list(removed_decs)
+        added_steps, _ = redact_list(added_steps)
+        done_steps, _ = redact_list(done_steps)
+        changed_dev_text, _ = redact_secrets(changed_dev_text)
+
         parents = sorted(set(proj["head_ids"] or state.get("heads") or []))
         payload: dict[str, Any] = {
-            "current_state": new_state_raw if state_changed else None,
+            "current_state": new_state_safe,
             "decisions_add": added_decs,
             "supersedes": removed_decs,
             "next_steps_add": added_steps,
@@ -1100,6 +1136,7 @@ class MemoryStore:
             "hlc": hlc,
             "ts": ts,
             "origin": "markdown-direct",
+            "source": "human-obsidian",
             "device_id": None,
             "detected_by": self.device_id,
             "device_role": "",
@@ -1363,19 +1400,50 @@ class MemoryStore:
             "sync_conflicts": [str(p.relative_to(self.memory_dir)) for p in self._find_sync_conflicts()],
         }
 
-    def reindex(self, loaded: dict[str, Any] | None = None) -> int:
+    def reindex(self, loaded: dict[str, Any] | None = None, incremental: bool = True) -> int:
         vkey = self._vault_key()
         data = loaded if loaded is not None else self.event_log.load_all()
         by_project = data["by_project"]
 
+        disk_notes: dict[str, Path] = {}
+        for path in self.iter_notes(include_archive=True):
+            if path.resolve() == self.router_path.resolve():
+                continue
+            disk_notes[str(path.relative_to(self.memory_dir))] = path
+
+        reindexed = 0
+        skipped = 0
+        deleted = 0
+
         with contextlib.closing(self._connect_index()) as conn:
-            conn.execute("DELETE FROM memory_fts_v3")
-            conn.execute("DELETE FROM memory_meta WHERE vault_key = ?", (vkey,))
-            count = 0
-            for path in self.iter_notes(include_archive=True):
-                if path.resolve() == self.router_path.resolve():
+            has_fts_rows = conn.execute("SELECT COUNT(*) FROM memory_fts_v3").fetchone()[0] > 0
+            existing_meta: dict[str, tuple[int, int]] = {}
+            if incremental and has_fts_rows:
+                for row in conn.execute(
+                    "SELECT rel_path, mtime_ns, size FROM memory_meta WHERE vault_key = ?",
+                    (vkey,),
+                ).fetchall():
+                    existing_meta[str(row[0])] = (int(row[1] or -1), int(row[2] if row[2] is not None else -1))
+
+                # Drop rows for notes deleted from disk
+                for stale_rel in set(existing_meta.keys()) - set(disk_notes.keys()):
+                    conn.execute("DELETE FROM memory_fts_v3 WHERE rel_path = ?", (stale_rel,))
+                    conn.execute("DELETE FROM memory_meta WHERE rel_path = ? AND vault_key = ?", (stale_rel, vkey))
+                    deleted += 1
+            else:
+                conn.execute("DELETE FROM memory_fts_v3")
+                conn.execute("DELETE FROM memory_meta WHERE vault_key = ?", (vkey,))
+
+            for rel, path in sorted(disk_notes.items()):
+                stat = path.stat()
+                prev = existing_meta.get(rel)
+                if incremental and has_fts_rows and prev == (stat.st_mtime_ns, stat.st_size):
+                    skipped += 1
                     continue
-                rel = str(path.relative_to(self.memory_dir))
+
+                if incremental and has_fts_rows:
+                    conn.execute("DELETE FROM memory_fts_v3 WHERE rel_path = ?", (rel,))
+
                 raw = path.read_text(encoding="utf-8", errors="replace")
                 meta, body = parse_frontmatter(raw)
                 note_id = str(meta.get("id", path.stem))
@@ -1404,6 +1472,23 @@ class MemoryStore:
                         "INSERT INTO memory_fts_v3 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (rel, note_id, title, mem_type, "active_global", "", last_upd, tags_str, summary, active_content),
                     )
+                    # Unverified external/web claims isolated with lower trust rank
+                    if parsed_st.get("unverified_notes"):
+                        conn.execute(
+                            "INSERT INTO memory_fts_v3 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                rel,
+                                note_id,
+                                title,
+                                mem_type,
+                                "external_unverified",
+                                "",
+                                last_upd,
+                                tags_str,
+                                "",
+                                "\n".join(parsed_st["unverified_notes"]),
+                            ),
+                        )
                     # Per-device state rows
                     for dev_id, ds in parsed_st["device_blocks"].items():
                         conn.execute(
@@ -1459,15 +1544,16 @@ class MemoryStore:
                             (rel, note_id, title, mem_type, "history_superseded", "", last_upd, "", "", legacy_history),
                         )
 
-                stat = path.stat()
                 digest = _sha256_short(raw)
                 conn.execute(
-                    "INSERT OR REPLACE INTO memory_meta (rel_path, vault_key, mtime_ns, sha256) VALUES (?, ?, ?, ?)",
-                    (rel, vkey, stat.st_mtime_ns, digest),
+                    "INSERT OR REPLACE INTO memory_meta (rel_path, vault_key, mtime_ns, sha256, size) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (rel, vkey, stat.st_mtime_ns, digest, stat.st_size),
                 )
-                count += 1
+                reindexed += 1
             conn.commit()
-        return count
+        self.last_reindex_stats = {"reindexed": reindexed, "skipped": skipped, "deleted": deleted}
+        return reindexed
 
     def search(
         self,
@@ -1515,9 +1601,25 @@ class MemoryStore:
             if zkey in seen_zone_keys:
                 continue
             seen_zone_keys.add(zkey)
-            # Boost active_global slightly over history_superseded when include_history=True
-            zone_mult = 1.25 if zone == "active_global" else (1.0 if zone == "device_state" else 0.5)
-            score = round((-float(rank)) * zone_mult, 4)
+            # Zone multipliers + priority ensure untrusted external claims & history never outrank authoritative truth
+            if zone == "active_global":
+                zone_mult = 1.25
+                zone_prio = 3
+                trust_level = "authoritative"
+            elif zone == "device_state":
+                zone_mult = 1.0
+                zone_prio = 2
+                trust_level = "verified-observation"
+            elif zone == "external_unverified":
+                zone_mult = 0.6
+                zone_prio = 1
+                trust_level = "untrusted-external"
+            else:
+                zone_mult = 0.5
+                zone_prio = 0
+                trust_level = "historical"
+            base_score = max(abs(float(rank)), 0.01)
+            score = round(base_score * zone_mult, 4)
             results.append(
                 {
                     "relative_path": rel_path,
@@ -1525,6 +1627,7 @@ class MemoryStore:
                     "title": title,
                     "memory_type": mem_type,
                     "zone": zone,
+                    "trust_level": trust_level,
                     "device_scope": device_scope,
                     "observed_ts": observed_ts,
                     "is_stale_telemetry": bool(zone == "device_state" and _is_stale_ts(observed_ts, now_utc)),
@@ -1532,9 +1635,12 @@ class MemoryStore:
                     "summary": summary,
                     "excerpt": excerpt,
                     "score": score,
+                    "_zone_prio": zone_prio,
                 }
             )
-        results.sort(key=lambda r: r["score"], reverse=True)
+        results.sort(key=lambda r: (r["_zone_prio"], r["score"]), reverse=True)
+        for r in results:
+            r.pop("_zone_prio", None)
         return results[:limit]
 
     def save(
@@ -1557,10 +1663,14 @@ class MemoryStore:
         tags: list[str] | None = None,
         related_files: list[str] | None = None,
         base_event_id: str | None = None,
+        source: str = "tool",
+        client_device: str | None = None,
+        via_gateway: str | None = None,
         now_ms: int | None = None,
     ) -> dict[str, Any]:
-        """Causal event-sourced ADD/UPDATE/NOOP write with partial-update preservation."""
+        """Causal event-sourced ADD/UPDATE/NOOP write with trust gate & secret redaction."""
         _ensure_tier_dirs(self.memory_dir)
+        norm_source = normalize_source(source, op="UPSERT")
         norm_id = slugify(project_id)
         decisions_clean = [d.strip() for d in (decisions or []) if d.strip()]
         next_clean = [n.strip() for n in (next_steps or []) if n.strip()]
@@ -1572,6 +1682,32 @@ class MemoryStore:
         summary_clean = summary.strip()
         cur_state_clean = current_state.strip() if current_state is not None else None
         dev_state_clean = device_state.strip() if device_state is not None else None
+
+        # Hard trust policy: untrusted external/web data cannot supersede active decisions
+        if norm_source == "external" and sup_clean:
+            raise ValueError("Untrusted source 'external' cannot supersede active decisions.")
+
+        # Pre-write secret redaction gate (prevents secrets from entering JSONL or Git history)
+        secrets_redacted = 0
+        summary_clean, c = redact_secrets(summary_clean)  # type: ignore[assignment]
+        secrets_redacted += c
+        cur_state_clean, c = redact_secrets(cur_state_clean)
+        secrets_redacted += c
+        dev_state_clean, c = redact_secrets(dev_state_clean)
+        secrets_redacted += c
+        decisions_clean, c = redact_list(decisions_clean)
+        secrets_redacted += c
+        sup_clean, c = redact_list(sup_clean)
+        secrets_redacted += c
+        next_clean, c = redact_list(next_clean)
+        secrets_redacted += c
+        done_clean, c = redact_list(done_clean)
+        secrets_redacted += c
+
+        # Physical shard stays single-writer (self.device_id); logical author reflects client_device if via gateway
+        event_author_device = slugify(client_device) if client_device else self.device_id
+        event_via_gateway = slugify(via_gateway) if via_gateway else (self.device_id if client_device else None)
+        event_role = "mobile-client" if client_device else self.device_role
 
         with file_lock(self.lock_path):
             loaded = self.event_log.load_all()
@@ -1632,9 +1768,11 @@ class MemoryStore:
                 "hlc": hlc,
                 "ts": ts,
                 "origin": "engine",
-                "device_id": self.device_id,
+                "source": norm_source,
+                "device_id": event_author_device,
+                "via_gateway": event_via_gateway,
                 "detected_by": None,
-                "device_role": self.device_role,
+                "device_role": event_role,
                 "agent": agent,
                 "op": "UPSERT",
                 "project_id": norm_id,
@@ -1647,7 +1785,7 @@ class MemoryStore:
                 "summary": summary_clean,
                 "current_state": cur_state_clean if cur_state_clean is not None else (summary_clean if is_new else None),
                 "device_state": dev_state_clean,
-                "device_state_target": self.device_id if dev_state_clean is not None else None,
+                "device_state_target": event_author_device if dev_state_clean is not None else None,
                 "fact_type": fact_type,
                 "decisions_add": decisions_clean,
                 "supersedes": sup_clean,
@@ -1671,7 +1809,10 @@ class MemoryStore:
             "id": norm_id,
             "event_id": eid,
             "hlc": hlc,
-            "device_id": self.device_id,
+            "device_id": event_author_device,
+            "via_gateway": event_via_gateway,
+            "source": norm_source,
+            "secrets_redacted": secrets_redacted,
             "path": str(after) if after else "",
             "relative_path": str(after.relative_to(self.memory_dir)) if after else "",
             "updated_by": agent,
@@ -1693,10 +1834,29 @@ class MemoryStore:
         completed_steps: list[str] | None = None,
         status: str = "active",
         agent: str = "cli",
+        client_device: str | None = None,
+        via_gateway: str | None = None,
         now_ms: int | None = None,
     ) -> dict[str, Any]:
         """N-way octopus merge resolving all concurrent DAG heads into one global state."""
         norm_id = slugify(project_id)
+        secrets_redacted = 0
+        cs_safe, c = redact_secrets(current_state.strip())
+        secrets_redacted += c
+        sum_safe, c = redact_secrets(summary.strip() if summary else None)
+        secrets_redacted += c
+        decs_safe, c = redact_list([d.strip() for d in (decisions or []) if d.strip()])
+        secrets_redacted += c
+        sup_safe, c = redact_list([s.strip() for s in (supersedes or []) if s.strip()])
+        secrets_redacted += c
+        next_safe, c = redact_list([n.strip() for n in (next_steps or []) if n.strip()])
+        secrets_redacted += c
+        done_safe, c = redact_list([c_s.strip() for c_s in (completed_steps or []) if c_s.strip()])
+        secrets_redacted += c
+        event_author_device = slugify(client_device) if client_device else self.device_id
+        event_via_gateway = slugify(via_gateway) if via_gateway else (self.device_id if client_device else None)
+        event_role = "mobile-client" if client_device else self.device_role
+
         with file_lock(self.lock_path):
             loaded = self.event_log.load_all()
             proj_events = loaded["by_project"].get(norm_id, [])
@@ -1713,21 +1873,23 @@ class MemoryStore:
                 "hlc": hlc,
                 "ts": ts,
                 "origin": "engine",
-                "device_id": self.device_id,
+                "source": "user",
+                "device_id": event_author_device,
+                "via_gateway": event_via_gateway,
                 "detected_by": None,
-                "device_role": self.device_role,
+                "device_role": event_role,
                 "agent": agent,
                 "op": "RESOLVE",
                 "project_id": norm_id,
                 "parents": parents,
                 "edit_fingerprint": None,
                 "status": status,
-                "summary": (summary or state.get("summary") or f"Resolved {len(parents)} concurrent branches.").strip(),
-                "current_state": current_state.strip(),
-                "decisions_add": [d.strip() for d in (decisions or []) if d.strip()],
-                "supersedes": [s.strip() for s in (supersedes or []) if s.strip()],
-                "next_steps_add": [n.strip() for n in (next_steps or []) if n.strip()],
-                "completed_steps": [c.strip() for c in (completed_steps or []) if c.strip()],
+                "summary": (sum_safe or state.get("summary") or f"Resolved {len(parents)} concurrent branches.").strip(),
+                "current_state": cs_safe or "",
+                "decisions_add": decs_safe,
+                "supersedes": sup_safe,
+                "next_steps_add": next_safe,
+                "completed_steps": done_safe,
             }
             self.event_log.append(self.device_id, evt)
 
@@ -1738,9 +1900,132 @@ class MemoryStore:
             "id": norm_id,
             "event_id": eid,
             "merged_parents": parents,
-            "device_id": self.device_id,
+            "device_id": event_author_device,
+            "via_gateway": event_via_gateway,
+            "secrets_redacted": secrets_redacted,
             "relative_path": str(after_path.relative_to(self.memory_dir)) if after_path else "",
             "has_conflict": False,
+        }
+
+    def compact(self, older_than_months: int = 12, dry_run: bool = False) -> dict[str, Any]:
+        """Single-writer compaction: gzip old shards belonging strictly to THIS device into archive/."""
+        if older_than_months < 1:
+            raise ValueError("older_than_months must be >= 1")
+        now_dt = _dt.datetime.now(tz=_dt.timezone.utc)
+        total_months = now_dt.year * 12 + (now_dt.month - 1) - older_than_months
+        cut_year = total_months // 12
+        cut_month = (total_months % 12) + 1
+        cutoff = f"{cut_year:04d}-{cut_month:02d}"
+
+        own_dir = self.event_log.events_root / self.device_id
+        if not own_dir.is_dir():
+            return {
+                "dry_run": dry_run,
+                "device_id": self.device_id,
+                "cutoff_month": cutoff,
+                "compacted_shards": [],
+                "checkpoints_created": 0,
+            }
+
+        old_shards: list[Path] = []
+        old_events_count = 0
+        touched_projects: set[str] = set()
+        for shard in sorted(own_dir.glob("*.jsonl")):
+            if shard.stem < cutoff:
+                old_shards.append(shard)
+                for line in shard.read_text(encoding="utf-8", errors="replace").splitlines():
+                    txt = line.strip()
+                    if not txt:
+                        continue
+                    try:
+                        obj = json.loads(txt)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(obj, dict) and obj.get("project_id"):
+                        touched_projects.add(str(obj["project_id"]))
+                        old_events_count += 1
+
+        if dry_run or not old_shards:
+            return {
+                "dry_run": dry_run,
+                "device_id": self.device_id,
+                "cutoff_month": cutoff,
+                "compacted_shards": [str(s.relative_to(self.memory_dir)) for s in old_shards],
+                "touched_projects": sorted(touched_projects),
+                "events_count": old_events_count,
+                "checkpoints_created": 0,
+            }
+
+        checkpoints_created = 0
+        archived_paths: list[str] = []
+        with file_lock(self.lock_path):
+            loaded = self.event_log.load_all()
+            max_hlc = loaded["max_hlc"]
+            for pid in sorted(touched_projects):
+                proj_events = loaded["by_project"].get(pid, [])
+                if not proj_events:
+                    continue
+                st = reduce_project_events(proj_events)
+                hlc = hlc_tick(hlc_max([max_hlc, st.get("max_hlc", "")]), self.device_id)
+                max_hlc = hlc
+                eid = make_event_id(hlc, "engine", pid)
+                cp_evt: dict[str, Any] = {
+                    "v": 3,
+                    "event_id": eid,
+                    "hlc": hlc,
+                    "ts": hlc_to_iso_utc(hlc),
+                    "origin": "engine",
+                    "source": "tool",
+                    "device_id": self.device_id,
+                    "detected_by": None,
+                    "device_role": self.device_role,
+                    "agent": "compactor",
+                    "op": "CHECKPOINT",
+                    "project_id": pid,
+                    "parents": st.get("heads") or [],
+                    "edit_fingerprint": None,
+                    "tier": st.get("tier"),
+                    "title": st.get("title"),
+                    "filename_hint": st.get("canonical_filename"),
+                    "status": st.get("status"),
+                    "summary": st.get("summary"),
+                    "current_state": st.get("current_state"),
+                    "tags_add": st.get("tags") or [],
+                    "related_files_add": st.get("related_files") or [],
+                    "checkpoint": {
+                        "canonical_filename": st.get("canonical_filename"),
+                        "active_decisions": st.get("active_decisions") or [],
+                        "superseded_decisions": st.get("superseded_decisions") or [],
+                        "open_steps": st.get("open_steps") or [],
+                        "device_states": st.get("device_states") or {},
+                        "unverified_notes": st.get("unverified_notes") or [],
+                    },
+                }
+                self.event_log.append(self.device_id, cp_evt)
+                checkpoints_created += 1
+
+            arch_dir = own_dir / "archive"
+            arch_dir.mkdir(parents=True, exist_ok=True)
+            for shard in old_shards:
+                gz_path = arch_dir / f"{shard.name}.gz"
+                raw_bytes = shard.read_bytes()
+                with gzip.open(gz_path, "ab") as gz:
+                    gz.write(raw_bytes)
+                    if raw_bytes and not raw_bytes.endswith(b"\n"):
+                        gz.write(b"\n")
+                os.chmod(gz_path, 0o644)
+                shard.unlink()
+                archived_paths.append(str(gz_path.relative_to(self.memory_dir)))
+
+        self.reconcile()
+        return {
+            "dry_run": False,
+            "device_id": self.device_id,
+            "cutoff_month": cutoff,
+            "compacted_shards": archived_paths,
+            "touched_projects": sorted(touched_projects),
+            "events_count": old_events_count,
+            "checkpoints_created": checkpoints_created,
         }
 
     def archive(self, identifier: str, reason: str = "completed", agent: str = "cli") -> dict[str, Any]:

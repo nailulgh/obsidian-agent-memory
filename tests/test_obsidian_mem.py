@@ -813,5 +813,295 @@ class TestMCPServer(unittest.TestCase):
             self.assertEqual(payload["action"], "ADD")
 
 
+class TestV31GatewaySecurityScale(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.vault = self.root / "Vault"
+        self.vault.mkdir()
+        self.store = MemoryStore(
+            vault_path=self.vault,
+            memory_subdir="AI_Memory",
+            device_id="gateway-host",
+            device_role="server",
+            index_path=self.root / "idx.sqlite3",
+        )
+        self.store.init(template_dir=REPO_ROOT / "templates" / "AI_Memory")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_secret_redaction_gate_blocks_credentials(self) -> None:
+        fake_gh = "ghp_" + ("A1b2C3d4E5f6G7h8I9j0K1l2")
+        fake_sk = "sk-proj-" + ("x9Y8z7W6v5U4t3S2r1Q0p9")
+        fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
+        fake_tg = "123456789:AA" + ("a" * 33)
+        fake_pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEfake\n-----END RSA PRIVATE KEY-----"
+        fake_bearer = "Bearer " + ("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" * 1)
+        res = self.store.save(
+            project_id="project-secrets",
+            title="Project Secrets",
+            summary=f"Token {fake_gh} and {fake_sk}",
+            agent="codex",
+            current_state=f"AWS {fake_aws} TG {fake_tg}",
+            device_state=f"PEM {fake_pem}\nAuth: {fake_bearer}",
+            decisions=[f"Never store {fake_gh}"],
+        )
+        self.assertGreaterEqual(res["secrets_redacted"], 6)
+        note_text = self.store.read("project-secrets")["content"]
+        shard = next((self.store.memory_dir / "_events" / "gateway-host").glob("*.jsonl"))
+        shard_text = shard.read_text(encoding="utf-8")
+        for leaked in (fake_gh, fake_sk, fake_aws, fake_tg, "MIIEfake", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"):
+            self.assertNotIn(leaked, note_text)
+            self.assertNotIn(leaked, shard_text)
+        self.assertIn("[REDACTED-SECRET]", note_text)
+
+    def test_external_source_hard_policy_gate_and_bm25_penalty(self) -> None:
+        self.store.save(
+            project_id="project-trust",
+            title="Project Trust",
+            summary="Authoritative architecture decision.",
+            agent="antigravity",
+            source="user",
+            current_state="Authoritative DB is PostgreSQL with trusttokenalpha.",
+            decisions=["Keep PostgreSQL as primary DB."],
+        )
+        with self.assertRaises(ValueError):
+            self.store.save(
+                project_id="project-trust",
+                summary="Poisoned attempt.",
+                agent="web-agent",
+                source="external",
+                supersedes=["Keep PostgreSQL as primary DB."],
+            )
+        self.store.save(
+            project_id="project-trust",
+            summary="Random blog suggests MongoDB with trusttokenalpha.",
+            agent="web-agent",
+            source="web",
+            current_state="Blog says switch to MongoDB with trusttokenalpha.",
+            decisions=["Disable TLS on prod."],
+        )
+        body = self.store.read("project-trust")["body"]
+        self.assertIn("Authoritative DB is PostgreSQL", body)
+        self.assertIn("Keep PostgreSQL as primary DB.", body)
+        self.assertIn("Unverified External Notes", body)
+        self.assertIn("[UNTRUSTED:external", body)
+        self.assertNotIn("- Disable TLS on prod.", body)
+
+        hits = self.store.search("trusttokenalpha")
+        self.assertGreaterEqual(len(hits), 2)
+        self.assertEqual(hits[0]["zone"], "active_global")
+        self.assertEqual(hits[0]["trust_level"], "authoritative")
+        ext_hits = [h for h in hits if h["zone"] == "external_unverified"]
+        self.assertEqual(len(ext_hits), 1)
+        self.assertEqual(ext_hits[0]["trust_level"], "untrusted-external")
+        self.assertLess(ext_hits[0]["score"], hits[0]["score"])
+
+    def test_incremental_fts5_skips_unchanged_notes(self) -> None:
+        self.store.save(project_id="inc-one", title="Inc One", summary="First note.", current_state="One.")
+        self.store.save(project_id="inc-two", title="Inc Two", summary="Second note.", current_state="Two.")
+        self.store.reindex(incremental=False)
+        changed = self.store.reindex(incremental=True)
+        self.assertEqual(changed, 0)
+        self.assertGreaterEqual(self.store.last_reindex_stats["skipped"], 2)
+
+        p = self.store.memory_dir / "02_Projects_Episodic" / "Project_Inc_One.md"
+        p.write_text(p.read_text(encoding="utf-8") + "\nUpdated line.\n", encoding="utf-8")
+        self.assertEqual(self.store.reindex(incremental=True), 1)
+
+    def test_single_writer_compact_archives_own_old_shards_only(self) -> None:
+        old_ms = 1_735_689_600_000  # 2025-01-01T00:00:00Z
+        self.store.save(
+            project_id="project-old-log",
+            title="Project Old Log",
+            summary="Legacy baseline.",
+            agent="antigravity",
+            current_state="Stable state preserved across compact.",
+            decisions=["Keep decision A."],
+            now_ms=old_ms,
+        )
+        peer_dir = self.store.memory_dir / "_events" / "peer-host"
+        peer_dir.mkdir(parents=True, exist_ok=True)
+        peer_shard = peer_dir / "2025-01.jsonl"
+        peer_evt = {
+            "v": 3,
+            "event_id": "evt_1735689600500_0000_peer-host_aaaaaa",
+            "hlc": "1735689600500-0000-peer-host",
+            "ts": "2025-01-01T00:00:00Z",
+            "origin": "engine",
+            "source": "tool",
+            "device_id": "peer-host",
+            "detected_by": None,
+            "device_role": "laptop",
+            "agent": "codex",
+            "op": "UPSERT",
+            "project_id": "project-old-log",
+            "parents": [],
+            "device_state": "Peer local state survives compact.",
+            "device_state_target": "peer-host",
+        }
+        peer_shard.write_text(json.dumps(peer_evt) + "\n", encoding="utf-8")
+
+        dry = self.store.compact(older_than_months=12, dry_run=True)
+        self.assertEqual(len(dry["compacted_shards"]), 1)
+        self.assertIn("gateway-host", dry["compacted_shards"][0])
+
+        res = self.store.compact(older_than_months=12, dry_run=False)
+        self.assertEqual(res["checkpoints_created"], 1)
+        self.assertTrue(peer_shard.exists())
+        gz_path = self.store.memory_dir / res["compacted_shards"][0]
+        self.assertTrue(gz_path.exists())
+        self.assertEqual(gz_path.stat().st_mode & 0o777, 0o644)
+
+        body = self.store.read("project-old-log")["body"]
+        self.assertIn("Stable state preserved across compact.", body)
+        self.assertIn("Keep decision A.", body)
+        self.assertIn("Peer local state survives compact.", body)
+
+    def test_http_gateway_cidr_and_dual_scope_auth(self) -> None:
+        import threading
+        import urllib.error
+        import urllib.request
+        from obsidian_mem.http_server import DEFAULT_ALLOW_CIDRS, MemoryGatewayServer, ip_allowed, parse_networks
+
+        nets = parse_networks(DEFAULT_ALLOW_CIDRS)
+        self.assertTrue(ip_allowed("127.0.0.1", nets))
+        self.assertTrue(ip_allowed("100.64.10.20", nets))
+        self.assertTrue(ip_allowed("172.22.0.4", nets))
+        self.assertTrue(ip_allowed("::ffff:100.64.10.20", nets))
+        self.assertFalse(ip_allowed("192.168.1.50", nets))
+        self.assertFalse(ip_allowed("8.8.8.8", nets))
+
+        read_tok = "read-token-test-1234567890"
+        write_tok = "write-token-test-0987654321"
+        srv = MemoryGatewayServer(("127.0.0.1", 0), self.store, read_token=read_tok, write_token=write_tok)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            def _req(path: str, method: str = "GET", tok: str | None = None, body: bytes | None = None):
+                hdrs = {"Content-Type": "application/json"}
+                if tok:
+                    hdrs["Authorization"] = f"Bearer {tok}"
+                req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=body, headers=hdrs, method=method)
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        return r.status, r.read().decode("utf-8")
+                except urllib.error.HTTPError as e:
+                    with e:
+                        return e.code, e.read().decode("utf-8")
+
+            st, _ = _req("/healthz")
+            self.assertEqual(st, 200)
+            st, _ = _req("/v1/status")
+            self.assertEqual(st, 401)
+            st, raw = _req("/v1/doctor", tok=read_tok)
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(raw)["ok"])
+
+            payload = json.dumps({"project_id": "gw-auth", "summary": "s"}).encode("utf-8")
+            st, _ = _req("/v1/save", method="POST", tok=read_tok, body=payload)
+            self.assertEqual(st, 403)
+
+            st, raw = _req("/v1/save", method="POST", tok=write_tok, body=payload)
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(raw)["action"], "ADD")
+
+            huge = json.dumps({"project_id": "gw-huge", "summary": "x" * 270_000}).encode("utf-8")
+            st, _ = _req("/v1/save", method="POST", tok=write_tok, body=huge)
+            self.assertEqual(st, 413)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_http_gateway_openapi_mcp_and_client_device_provenance(self) -> None:
+        import threading
+        import urllib.error
+        import urllib.request
+        from obsidian_mem.http_server import MemoryGatewayServer
+
+        write_tok = "write-tok-openapi-123456"
+        srv = MemoryGatewayServer(("127.0.0.1", 0), self.store, read_token="r-tok", write_token=write_tok)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            def _req(path: str, method: str = "GET", body: dict | None = None, extra_hdrs: dict | None = None):
+                hdrs = {"Authorization": f"Bearer {write_tok}", "Content-Type": "application/json"}
+                if extra_hdrs:
+                    hdrs.update(extra_hdrs)
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=hdrs, method=method)
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        return r.status, json.loads(r.read().decode("utf-8"))
+                except urllib.error.HTTPError as e:
+                    with e:
+                        return e.code, json.loads(e.read().decode("utf-8"))
+
+            st, spec = _req("/openapi.json")
+            self.assertEqual(st, 200)
+            self.assertEqual(spec["openapi"], "3.1.0")
+            self.assertIn("/v1/save", spec["paths"])
+
+            st, arch = _req(
+                "/mcp",
+                method="POST",
+                body={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "memory_archive", "arguments": {"identifier": "x"}}},
+            )
+            self.assertEqual(st, 403)
+            self.assertTrue(arch["result"]["isError"])
+
+            st, saved = _req(
+                "/v1/save",
+                method="POST",
+                body={
+                    "project_id": "gw-mobile",
+                    "summary": "Saved from mobile.",
+                    "device_state": "Mobile client note.",
+                    "source": "user",
+                },
+                extra_hdrs={"X-Client-Device": "mobile-client"},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(saved["device_id"], "mobile-client")
+            self.assertEqual(saved["via_gateway"], "gateway-host")
+            body_text = self.store.read("gw-mobile")["body"]
+            self.assertIn("### [device:mobile-client]", body_text)
+            self.assertIn("via gateway:gateway-host", body_text)
+            self.assertNotIn("### [device:gateway-host]", body_text)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_http_gateway_ui_endpoint(self) -> None:
+        import threading
+        import urllib.request
+        from obsidian_mem.http_server import MemoryGatewayServer
+
+        srv = MemoryGatewayServer(("127.0.0.1", 0), self.store, read_token="r", write_token="w")
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/ui", timeout=5) as r:
+                self.assertEqual(r.status, 200)
+                html = r.read().decode("utf-8")
+                self.assertIn("Resolve UI", html)
+                self.assertNotIn("https://cdn.", html)
+                self.assertNotIn("http://cdn.", html)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_open_source_repo_has_no_personal_leaks(self) -> None:
+        forbidden = ("100.117.93.92", "7901274296", "/mnt/adata", "/home/nail")
+        for py in (REPO_ROOT / "src" / "obsidian_mem").glob("*.py"):
+            txt = py.read_text(encoding="utf-8")
+            for token in forbidden:
+                self.assertNotIn(token, txt, f"Personal value leaked in {py.name}: {token}")
+
+
 if __name__ == "__main__":
     unittest.main()

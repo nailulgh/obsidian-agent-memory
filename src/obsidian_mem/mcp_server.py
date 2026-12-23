@@ -67,6 +67,7 @@ TOOLS: list[dict[str, Any]] = [
                 "current_state": {"type": "string", "description": "Global truth snapshot (optional; omitting preserves existing global state)."},
                 "device_state": {"type": "string", "description": "Host-local state snapshot (paths, containers, hardware) isolated to this device."},
                 "fact_type": {"type": "string", "enum": ["decision", "state", "telemetry"], "default": "state"},
+                "source": {"type": "string", "enum": ["user", "tool", "external", "web"], "default": "tool", "description": "Trust tier: user | tool | external/web (external cannot supersede decisions or overwrite global state)."},
                 "decisions": {"type": "array", "items": {"type": "string"}, "description": "Incremental active decisions to upsert."},
                 "supersedes": {"type": "array", "items": {"type": "string"}, "description": "Earlier decisions to retire from Active Decisions."},
                 "next_steps": {"type": "array", "items": {"type": "string"}, "description": "New open next steps to add."},
@@ -158,6 +159,7 @@ def dispatch_tool(store: MemoryStore, name: str, args: dict[str, Any]) -> dict[s
                     current_state=args.get("current_state"),
                     device_state=args.get("device_state"),
                     fact_type=str(args.get("fact_type", "state")),
+                    source=str(args.get("source", "tool")),
                     decisions=args.get("decisions"),
                     supersedes=args.get("supersedes"),
                     next_steps=args.get("next_steps"),
@@ -167,6 +169,8 @@ def dispatch_tool(store: MemoryStore, name: str, args: dict[str, Any]) -> dict[s
                     tier=str(args.get("tier", "episodic")),
                     tags=args.get("tags"),
                     base_event_id=args.get("base_event_id"),
+                    client_device=args.get("client_device"),
+                    via_gateway=args.get("via_gateway"),
                 )
             )
         if name == "memory_resolve":
@@ -181,6 +185,8 @@ def dispatch_tool(store: MemoryStore, name: str, args: dict[str, Any]) -> dict[s
                     completed_steps=args.get("completed_steps"),
                     status=str(args.get("status", "active")),
                     agent=str(args.get("agent", "mcp-client")),
+                    client_device=args.get("client_device"),
+                    via_gateway=args.get("via_gateway"),
                 )
             )
         if name == "memory_archive":
