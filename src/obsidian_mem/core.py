@@ -164,6 +164,7 @@ def atomic_write_text(path: Path, content: str) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
+        os.chmod(tmp_name, 0o644)
         os.replace(tmp_name, path)
     except Exception:
         with contextlib.suppress(OSError):
@@ -772,7 +773,72 @@ class MemoryStore:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sync_watermarks (
+                vault_key TEXT PRIMARY KEY,
+                fingerprint TEXT NOT NULL
+            )
+            """
+        )
         return conn
+
+    def _compute_sync_fingerprint(self) -> str:
+        """Fast mtime/size fingerprint across event shards, active notes, and sync-conflict files."""
+        entries: list[str] = []
+        ev_root = self.memory_dir / EVENTS_DIRNAME
+        if ev_root.is_dir():
+            for shard in sorted(ev_root.rglob("*.jsonl")):
+                try:
+                    st = shard.stat()
+                    rel = shard.relative_to(self.memory_dir).as_posix()
+                    entries.append(f"E:{rel}:{st.st_mtime_ns}:{st.st_size}")
+                except OSError:
+                    continue
+        for note in self.iter_notes(include_archive=False):
+            if note.resolve() == self.router_path.resolve():
+                continue
+            try:
+                st = note.stat()
+                rel = note.relative_to(self.memory_dir).as_posix()
+                entries.append(f"N:{rel}:{st.st_mtime_ns}:{st.st_size}")
+            except OSError:
+                continue
+        for cpath in self._find_sync_conflicts():
+            try:
+                st = cpath.stat()
+                rel = cpath.relative_to(self.memory_dir).as_posix()
+                entries.append(f"C:{rel}:{st.st_mtime_ns}:{st.st_size}")
+            except OSError:
+                continue
+        return hashlib.sha256("\n".join(entries).encode("utf-8")).hexdigest()
+
+    def _get_sync_watermark(self) -> str | None:
+        vkey = self._vault_key()
+        with contextlib.closing(self._connect_index()) as conn:
+            row = conn.execute(
+                "SELECT fingerprint FROM sync_watermarks WHERE vault_key = ?",
+                (vkey,),
+            ).fetchone()
+        return row[0] if row else None
+
+    def _set_sync_watermark(self, fingerprint: str) -> None:
+        vkey = self._vault_key()
+        with contextlib.closing(self._connect_index()) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO sync_watermarks (vault_key, fingerprint) VALUES (?, ?)",
+                (vkey, fingerprint),
+            )
+            conn.commit()
+
+    def _maybe_reconcile(self) -> None:
+        """Auto-reconcile peer event shards / human edits / sync conflicts when disk changed."""
+        if not self.memory_dir.is_dir():
+            return
+        fp = self._compute_sync_fingerprint()
+        if fp == self._get_sync_watermark():
+            return
+        self.reconcile()
 
     def _vault_key(self) -> str:
         return hashlib.sha256(str(self.memory_dir).encode("utf-8")).hexdigest()[:16]
@@ -934,6 +1000,7 @@ class MemoryStore:
         parts.append(state_slot)
         if middle.strip():
             clean_middle = re.sub(r"^(?:---[ \t]*\n*)+", lambda _: "", middle.strip()).strip()
+            clean_middle = re.sub(r"(?:\n*---[ \t]*)+$", lambda _: "", clean_middle).strip()
             if clean_middle:
                 parts.append("---\n\n" + clean_middle)
         # Include HISTORY slot if there are v3 log entries or existing legacy history
@@ -1169,6 +1236,7 @@ class MemoryStore:
             sc = self._handle_sync_conflicts(by_project)
             router_changed = self._rebuild_router_unlocked(loaded=loaded, sync_conflicts=sc["unresolved"])
             self.reindex(loaded=loaded)
+            self._set_sync_watermark(self._compute_sync_fingerprint())
             return {
                 "projects_reconciled": len(by_project),
                 "promoted_human_edits": promoted,
@@ -1225,6 +1293,7 @@ class MemoryStore:
         return "\n".join(lines)
 
     def read(self, identifier: str) -> dict[str, Any]:
+        self._maybe_reconcile()
         loaded = self.event_log.load_all()
         path = self._find_by_id_or_name(identifier)
         if not path:
@@ -1253,12 +1322,14 @@ class MemoryStore:
         }
 
     def read_router(self) -> str:
+        self._maybe_reconcile()
         if not self.router_path.exists():
             with file_lock(self.lock_path):
                 self._rebuild_router_unlocked()
         return self.router_path.read_text(encoding="utf-8")
 
     def status(self) -> dict[str, Any]:
+        self._maybe_reconcile()
         counts: dict[str, int] = {}
         active_projects = 0
         archived_projects = 0
@@ -1406,6 +1477,7 @@ class MemoryStore:
         include_history: bool = False,
         device_filter: str | None = None,
     ) -> list[dict[str, Any]]:
+        self._maybe_reconcile()
         tokens = re.findall(r"[\w-]+", query.strip(), flags=re.UNICODE)
         if not tokens:
             return []

@@ -3,7 +3,7 @@
   "name": "obsidian-agent-memory",
   "displayName": "Obsidian Agent Memory",
   "description": "Universal multi-agent long-term memory plugin turning any Obsidian vault into a shared, Markdown-native cognitive brain (CLI + zero-dependency MCP Server + Agent Skills).",
-  "version": "3.0.0",
+  "version": "3.0.2",
   "author": "Muhammad Nailul Ghufron Majid",
   "license": "MIT",
   "homepage": "https://github.com/nailulgh/obsidian-agent-memory",

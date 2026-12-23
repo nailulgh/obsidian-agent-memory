@@ -467,16 +467,15 @@ class TestMultiDeviceV3(unittest.TestCase):
         router_conflict = self.store_a.memory_dir / "00_MEMORY_ROUTER.sync-conflict-20261223-120000-ABC.md"
         router_conflict.write_text("stale router conflict", encoding="utf-8")
 
-        # Excluded from search even before reconcile
+        # Auto-reconcile on search() / read_router() excludes & heals conflicts automatically
         self.assertEqual(self.store_a.search("xyzzyconflict999"), [])
         self.assertNotIn("sync-conflict", self.store_a.read_router())
-
-        rec = self.store_a.reconcile()
-        self.assertEqual(len(rec["sync_conflicts_healed"]), 2)
         self.assertFalse(router_conflict.exists())
         self.assertFalse(conflict_note.exists())
         self.assertIn("Keep me.", note_path.read_text(encoding="utf-8"))
         self.assertTrue((self.store_a.memory_dir / ".quarantine_resolved").is_dir())
+        rec = self.store_a.reconcile()
+        self.assertEqual(rec["sync_conflicts_healed"], [])
 
     def test_stale_read_base_event_id_catches_concurrent_overwrite(self) -> None:
         r1 = self.store_a.save(
@@ -663,6 +662,52 @@ class TestMultiDeviceV3(unittest.TestCase):
         self.assertFalse(self.store_a.read("project-peer-md")["has_conflict"])
         self.assertIn("Upgraded global state v3.", self.store_a.read("project-peer-md")["body"])
         self.assertIn("ThinkPad local state.", self.store_a.read("project-peer-md")["body"])
+
+    def test_auto_reconcile_on_read_router_and_search(self) -> None:
+        self.store_a.save(
+            project_id="project-autorec",
+            title="Project AutoRec",
+            summary="Peer update awaiting auto-reconcile.",
+            agent="antigravity",
+            current_state="UniqueAutoRecToken global state.",
+            device_state="Axioo local AutoRecDeviceToken.",
+        )
+        # Copy ONLY Axioo's event shard to store_b WITHOUT calling store_b.reconcile()
+        _sync_events(self.store_a.memory_dir, self.store_b.memory_dir, only_device="axioo-hype7")
+
+        hits = self.store_b.search("UniqueAutoRecToken")
+        self.assertTrue(any(h["id"] == "project-autorec" for h in hits))
+        rd = self.store_b.read("project-autorec")
+        self.assertIn("### [device:axioo-hype7]", rd["body"])
+        self.assertIn("AutoRecDeviceToken", rd["body"])
+        self.assertIn("project-autorec", self.store_b.read_router())
+
+    def test_no_trailing_duplicate_hr_and_0644_perms(self) -> None:
+        res = self.store_a.save(
+            project_id="project-clean-hr",
+            title="Project Clean HR",
+            summary="Checks trailing separator and file mode.",
+            agent="antigravity",
+            current_state="Active.",
+        )
+        self.store_a.save(
+            project_id="project-clean-hr",
+            summary="Add history slot.",
+            agent="antigravity",
+            decisions=["Keep clean separators."],
+        )
+        np = Path(res["path"])
+        txt = np.read_text(encoding="utf-8")
+        txt = txt.replace(STATE_END, STATE_END + "\n\n---\n\n## Manual Middle\nBody text.\n\n---\n", 1)
+        np.write_text(txt, encoding="utf-8")
+        self.store_a.reconcile()
+        final_txt = np.read_text(encoding="utf-8")
+        self.assertEqual(final_txt.count("\n---\n\n---\n"), 0)
+        self.assertIn("Body text.", final_txt)
+        # Check 0644 permissions on projected .md and .jsonl shard
+        self.assertEqual(np.stat().st_mode & 0o777, 0o644)
+        shard = next((self.store_a.memory_dir / "_events" / "axioo-hype7").glob("*.jsonl"))
+        self.assertEqual(shard.stat().st_mode & 0o777, 0o644)
 
 
 class TestAdapters(unittest.TestCase):
