@@ -1,40 +1,29 @@
-# Obsidian Agent Memory (v2.0)
+# Obsidian Agent Memory (v3.0)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+ Stdlib](https://img.shields.io/badge/Python-3.10%2B%20Zero--Deps-blue.svg)](src/obsidian_mem)
 [![MCP Ready](https://img.shields.io/badge/MCP-stdio%20server-7C3AED.svg)](src/obsidian_mem/mcp_server.py)
 [![Obsidian Markdown](https://img.shields.io/badge/Obsidian-Markdown%20First-6E56CF.svg)](templates/AI_Memory)
 
-**Universal Multi-Agent Long-Term Memory** that turns any local **Obsidian Vault** into a shared, Markdown-native cognitive brain across **Antigravity, OpenAI Codex, Claude Code, Gemini CLI, GitHub Copilot CLI, Hermes, Cursor, OpenCode**, and any future MCP or `AGENTS.md`-compatible agent.
+**Universal Multi-Agent, Multi-Device Long-Term Memory** — a causal, bi-temporal, local-first memory engine turning any **Obsidian Vault** (synced via Syncthing, Git, or cloud drive) into a conflict-safe shared brain across **Antigravity, OpenAI Codex, Claude Code, Gemini CLI, GitHub Copilot CLI, Hermes, Cursor, OpenCode**, and any MCP / `AGENTS.md`-compatible agent.
 
-> Previously published as `antigravity-obsidian-memory` (`v1.0`). Renamed in `v2.0` to reflect full cross-agent interoperability (GitHub automatically redirects old links).
+> Previously published as `antigravity-obsidian-memory` (`v1.0`) and `obsidian-agent-memory` (`v2.0`).
 
 ---
 
-## Why v2.0?
+## What's New in v3.0 (Causal Bi-Temporal Multi-Device)
 
-| Challenge | How v2.0 Solves It |
+| Challenge | How v3.0 Solves It |
 | :--- | :--- |
-| Different agents ignore each other's config dirs | **Multi-manifest + Declarative Adapter Registry** (`~/.agents/skills`, `AGENTS.md`, MCP) |
-| Installing overwrites existing user rules | **Non-destructive managed blocks** (`<!-- BEGIN OBSIDIAN-AGENT-MEMORY -->`) |
-| Multiple agents corrupt Markdown tables | **Atomic writes + file locking + auto-rebuilt router** |
-| Old decisions get confused with new ones | **Current State Snapshot** separated from append-only **Session History** with `agent:` provenance & `supersedes` |
-| Router grows bloated over time | **`archive` tier (`05_Archive/`)** keeps `00_MEMORY_ROUTER.md` compact |
-| External `pip` / `node_modules` install failures | **100% Python 3.10+ standard library (0 external dependencies)** |
-
----
-
-## Architecture (3 Layers)
-
-1. **Layer 1 — Obsidian Vault (100% Pure Markdown):**
-   - `00_MEMORY_ROUTER.md` (compact Map of Content)
-   - `01_User_Profile/` · `02_Projects_Episodic/` · `03_Knowledge_Semantic/` · `04_Workflows_Procedural/` · `05_Archive/`
-   - Auto-detects legacy `Atlas/AI_Memory/` (Ideaverse / v1.0) or creates clean `AI_Memory/`.
-2. **Layer 2 — Multi-Agent Adapter Registry:**
-   - Native manifests: `plugin.json` (Antigravity), `.claude-plugin/plugin.json` (Claude Code), `gemini-extension.json` (Gemini CLI), `skills/*/SKILL.md` (Agent Skills standard), `rules/AGENTS.md`.
-   - Built-in adapters: `universal-skills`, `antigravity`, `codex`, `claude-code`, `gemini-cli`, `copilot-cli`, `hermes`, `cursor`, `opencode`, plus `--custom-agent`.
-3. **Layer 3 — Zero-Dependency Engine (`obsidian-mem` CLI + MCP `stdio`):**
-   - Tools: `memory_status`, `memory_router`, `memory_search` (SQLite FTS5 BM25), `memory_read`, `memory_save` (Mem0 ADD/UPDATE/NOOP), `memory_archive`.
+| Two laptops/agents overwrite the same Markdown file | **Single-writer monthly JSONL event shards** (`_events/<device_id>/YYYY-MM.jsonl`) — zero write conflicts on Syncthing |
+| Laptop clock skew after sleep/suspend | **Hybrid Logical Clocks (HLC)** + causal DAG `parents` pointers (Kulkarni et al., 2014) |
+| Cloned `config.json` causes colliding writers | **Hardware-bound `device_id`** tied to OS machine fingerprint |
+| AI confuses remote host paths/services with local ones | **`[RUNTIME CONTEXT]` self-awareness header** + namespaced `## Device States` + `>24h` stale snapshot warnings |
+| Partial `memory_save` wipes existing decisions/tasks | **Patch / OR-Set semantics** + bi-temporal `supersedes` retirement |
+| Old Session History outranks active truth in BM25 | **Zone-separated SQLite FTS5** (`active_global` / `device_state` / `history_superseded`, excluded by default) |
+| Direct manual edits in Obsidian (e.g., mobile) get overwritten or misattributed | **Slot-anchored Markdown** + SHA mismatch auto-promotion tagged `origin:markdown-direct` + `detected_by:<host>` with dual-detection coalescing |
+| Offline concurrent edits to global state silently clobber | **N-way conflict detection (`>= 2` branches)** with explicit WARNING callout, Conservative Abstention, and octopus-merge `memory_resolve` |
+| `.sync-conflict` files pollute search/router | Automatic quarantine, router auto-heal, and byte-identical convergent projection |
 
 ---
 
@@ -45,6 +34,7 @@
 git clone https://github.com/nailulgh/obsidian-agent-memory.git
 cd obsidian-agent-memory
 ./setup.sh --vault "/path/to/your/obsidian-vault"
+obsidian-mem device --set-id my-laptop --set-role workstation-daily
 ```
 
 ### Windows (PowerShell)
@@ -52,28 +42,23 @@ cd obsidian-agent-memory
 .\setup.ps1 -VaultPath "C:\path\to\your\obsidian-vault"
 ```
 
-### Connect a Future / Custom Agent
-```bash
-obsidian-mem install \
-  --custom-agent my-agent \
-  --custom-rules ~/.my-agent/AGENTS.md \
-  --custom-skills ~/.my-agent/skills \
-  --custom-mcp-json ~/.my-agent/mcp.json
-```
-
 ---
 
 ## Everyday CLI Commands
 
 ```bash
-obsidian-mem status
-obsidian-mem router
-obsidian-mem search "database migration"
-obsidian-mem read project-alpha
-obsidian-mem save --project-id project-alpha --agent codex --summary "Added FTS5 search" --decision "Use stdlib sqlite3"
+obsidian-mem device                                    # Show local hardware-bound device identity
+obsidian-mem status                                    # Vault, devices, conflicts, sync status
+obsidian-mem router --with-context                     # Grounded router for AI recall
+obsidian-mem search "database migration"               # Active truth + device states (excludes history)
+obsidian-mem search "old decision" --include-history   # Opt-in historical audit
+obsidian-mem read project-alpha --with-context         # Note + head_events + conflict state
+obsidian-mem save --project-id project-alpha --agent codex --summary "Updated pool size" --device-state "Local dev: sqlite3" --decision "Use WAL mode"
+obsidian-mem resolve project-alpha --current-state "Merged authoritative state"
+obsidian-mem reconcile                                 # Apply peer event shards & promote human edits
+obsidian-mem migrate --dry-run                         # Preview non-destructive migration of legacy notes
 obsidian-mem archive project-old --reason completed
 obsidian-mem doctor
-obsidian-mem uninstall --agents auto
 ```
 
 ---

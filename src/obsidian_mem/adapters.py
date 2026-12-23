@@ -122,14 +122,13 @@ def detect_agents(home: Path | None = None) -> list[str]:
 def render_managed_rule(memory_dir: Path, router_path: Path, sop_path: Path) -> str:
     return (
         f"{MANAGED_BEGIN}\n"
-        "## Shared Obsidian Agent Memory (v2.0)\n\n"
+        "## Shared Obsidian Agent Memory (v3.0)\n\n"
         f"- **Memory Vault Location:** `{memory_dir}`\n"
         f"- **Router (read first):** `{router_path}`\n"
         f"- **SOP:** `{sop_path}`\n"
-        "- **Recall:** When starting a task or switching context, read `00_MEMORY_ROUTER.md` first (or call MCP `memory_router` / `memory_search`), then load only the relevant note.\n"
-        "- **Save (`/save-memory`):** When the user asks to save/summarize session memory, call MCP `memory_save` (or CLI `obsidian-mem save`) with your `agent` name, `current_state`, `decisions`, `files_changed`, and `next_steps`.\n"
-        "- **Provenance & Evolution:** Always preserve existing `## Session History`, update `## Current State & Active Decisions`, and record `supersedes` when replacing an earlier decision.\n"
-        "- **Conflict Safety:** Do not edit `00_MEMORY_ROUTER.md` manually when MCP/CLI is available; let `obsidian-mem` regenerate it atomically.\n"
+        "- **Recall & Grounding:** When starting a task or switching context, call MCP `memory_router` / `memory_search` (or `obsidian-mem router --with-context`). Obey `[RUNTIME CONTEXT]`: treat `[device:<other>]` as remote state and `origin:markdown-direct` as a direct Markdown edit (`detected_by` only indicates which host ingested it).\n"
+        "- **Save (`/save-memory`):** Use MCP `memory_save` (or `obsidian-mem save`) with your `agent` name. Put host-specific paths/services/telemetry in `device_state` and shared project truth in `current_state`. Send only incremental `decisions`, `supersedes`, `next_steps`, and `completed_steps`, plus `base_event_id` after `memory_read`.\n"
+        "- **Conflict Safety:** Never guess on `UNRESOLVED MULTI-DEVICE CONFLICT` or `status: conflict` — ask the user or resolve explicitly via MCP `memory_resolve` (`obsidian-mem resolve`). Never edit `00_MEMORY_ROUTER.md` or `_events/` manually.\n"
         f"{MANAGED_END}\n"
     )
 
@@ -143,7 +142,7 @@ def upsert_managed_block(target: Path, block: str) -> str:
     existing = target.read_text(encoding="utf-8", errors="replace")
     pattern = re.compile(re.escape(MANAGED_BEGIN) + r".*?" + re.escape(MANAGED_END) + r"\n?", re.DOTALL)
     if pattern.search(existing):
-        updated = pattern.sub(block, existing, count=1)
+        updated = pattern.sub(lambda _: block, existing, count=1)
         if updated == existing:
             return "unchanged"
         atomic_write_text(target, updated)
@@ -255,7 +254,7 @@ def upsert_mcp_toml(config_path: Path, repo_root: Path, memory_dir: Path, python
         re.DOTALL,
     )
     if pattern.search(existing):
-        updated = pattern.sub(block, existing, count=1)
+        updated = pattern.sub(lambda _: block, existing, count=1)
         if updated == existing:
             return "unchanged"
         atomic_write_text(config_path, updated)

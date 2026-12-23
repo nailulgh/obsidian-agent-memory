@@ -1,4 +1,4 @@
-"""Zero-dependency Model Context Protocol (MCP) server over stdio (JSON-RPC 2.0)."""
+"""Zero-dependency Model Context Protocol (MCP) server over stdio (JSON-RPC 2.0, v3.0)."""
 
 from __future__ import annotations
 
@@ -15,23 +15,25 @@ PROTOCOL_VERSION = "2024-11-05"
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "memory_status",
-        "description": "Show Obsidian memory vault path, active/archived note counts, and index location.",
+        "description": "Show Obsidian memory vault path, device identity, conflict counts, active/archived counts, and index location.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "memory_router",
-        "description": "Read 00_MEMORY_ROUTER.md (compact Map of Content). Always call this first before loading project notes.",
+        "description": "Read [RUNTIME CONTEXT] + 00_MEMORY_ROUTER.md (compact Map of Content). Always call this first before loading project notes.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "memory_search",
-        "description": "Search across Obsidian AI memory notes using SQLite FTS5 BM25 ranking.",
+        "description": "Search active Obsidian AI memory zones using zone-separated SQLite FTS5 BM25 ranking (excludes Session History & superseded decisions by default).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Search query keywords."},
                 "limit": {"type": "integer", "description": "Max results (default 8).", "default": 8},
                 "include_archive": {"type": "boolean", "description": "Include 05_Archive notes.", "default": False},
+                "include_history": {"type": "boolean", "description": "Include Session History & superseded decisions.", "default": False},
+                "device_filter": {"type": "string", "description": "Optional device_id filter for device_state hits."},
             },
             "required": ["query"],
             "additionalProperties": False,
@@ -39,7 +41,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "memory_read",
-        "description": "Read a specific memory note by id, basename, or relative path.",
+        "description": "Read a specific memory note with [RUNTIME CONTEXT], head_events, and conflict metadata.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -52,8 +54,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "memory_save",
         "description": (
-            "Save or update a memory note using Mem0 ADD/UPDATE/NOOP logic, atomic writes, file locking, "
-            "agent provenance, Current State snapshot, and automatic 00_MEMORY_ROUTER.md regeneration."
+            "Save or update a memory note via v3.0 single-writer causal event log with HLC ordering, "
+            "device/agent provenance, partial-update preservation, and bi-temporal decision lifecycle."
         ),
         "inputSchema": {
             "type": "object",
@@ -62,27 +64,52 @@ TOOLS: list[dict[str, Any]] = [
                 "title": {"type": "string", "description": "Human-readable note title."},
                 "summary": {"type": "string", "description": "Concise 1-2 sentence executive summary."},
                 "agent": {"type": "string", "description": "Agent name for provenance (e.g., codex, claude-code, antigravity, hermes)."},
-                "current_state": {"type": "string", "description": "Current truth snapshot replacing the top section."},
-                "decisions": {"type": "array", "items": {"type": "string"}, "description": "Active architectural/key decisions."},
-                "supersedes": {"type": "array", "items": {"type": "string"}, "description": "Earlier decisions replaced by this update."},
-                "next_steps": {"type": "array", "items": {"type": "string"}, "description": "Open next steps."},
+                "current_state": {"type": "string", "description": "Global truth snapshot (optional; omitting preserves existing global state)."},
+                "device_state": {"type": "string", "description": "Host-local state snapshot (paths, containers, hardware) isolated to this device."},
+                "fact_type": {"type": "string", "enum": ["decision", "state", "telemetry"], "default": "state"},
+                "decisions": {"type": "array", "items": {"type": "string"}, "description": "Incremental active decisions to upsert."},
+                "supersedes": {"type": "array", "items": {"type": "string"}, "description": "Earlier decisions to retire from Active Decisions."},
+                "next_steps": {"type": "array", "items": {"type": "string"}, "description": "New open next steps to add."},
+                "completed_steps": {"type": "array", "items": {"type": "string"}, "description": "Completed steps to remove from open Next Steps."},
                 "files_changed": {"type": "array", "items": {"type": "string"}, "description": "Files or wikilinks changed."},
                 "status": {"type": "string", "description": "Lifecycle status (active, completed, paused, reference).", "default": "active"},
                 "tier": {"type": "string", "enum": ["profile", "episodic", "semantic", "procedural"], "default": "episodic"},
                 "tags": {"type": "array", "items": {"type": "string"}},
+                "base_event_id": {"type": "string", "description": "Optional head event ID observed during memory_read (stale-read conflict guard)."},
             },
             "required": ["project_id", "summary"],
             "additionalProperties": False,
         },
     },
     {
+        "name": "memory_resolve",
+        "description": "Resolve an N-way unresolved multi-device conflict by merging all concurrent DAG heads into one authoritative global state.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string", "description": "Project ID showing unresolved conflict."},
+                "current_state": {"type": "string", "description": "Merged authoritative global state."},
+                "summary": {"type": "string", "description": "Optional updated executive summary."},
+                "decisions": {"type": "array", "items": {"type": "string"}},
+                "supersedes": {"type": "array", "items": {"type": "string"}},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "completed_steps": {"type": "array", "items": {"type": "string"}},
+                "status": {"type": "string", "default": "active"},
+                "agent": {"type": "string", "default": "mcp-client"},
+            },
+            "required": ["project_id", "current_state"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "memory_archive",
-        "description": "Move a completed/stale memory note into 05_Archive/ and refresh 00_MEMORY_ROUTER.md.",
+        "description": "Move a completed/stale memory note into 05_Archive/ via causal event and refresh 00_MEMORY_ROUTER.md.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "identifier": {"type": "string", "description": "Note id or filename to archive."},
                 "reason": {"type": "string", "description": "Archive reason.", "default": "completed"},
+                "agent": {"type": "string", "default": "mcp-client"},
             },
             "required": ["identifier"],
             "additionalProperties": False,
@@ -104,15 +131,21 @@ def dispatch_tool(store: MemoryStore, name: str, args: dict[str, Any]) -> dict[s
         if name == "memory_status":
             return _text_result(store.status())
         if name == "memory_router":
-            return _text_result(store.read_router())
+            ctx = store.format_runtime_context()
+            return _text_result(ctx + "\n\n---\n\n" + store.read_router())
         if name == "memory_search":
-            return _text_result(
-                store.search(
-                    query=str(args.get("query", "")),
-                    limit=int(args.get("limit", 8)),
-                    include_archive=bool(args.get("include_archive", False)),
-                )
+            hits = store.search(
+                query=str(args.get("query", "")),
+                limit=int(args.get("limit", 8)),
+                include_archive=bool(args.get("include_archive", False)),
+                include_history=bool(args.get("include_history", False)),
+                device_filter=args.get("device_filter"),
             )
+            payload = {
+                "runtime_context": store.format_runtime_context(),
+                "results": hits,
+            }
+            return _text_result(payload)
         if name == "memory_read":
             return _text_result(store.read(str(args["identifier"])))
         if name == "memory_save":
@@ -123,13 +156,31 @@ def dispatch_tool(store: MemoryStore, name: str, args: dict[str, Any]) -> dict[s
                     summary=str(args["summary"]),
                     agent=str(args.get("agent", "mcp-client")),
                     current_state=args.get("current_state"),
+                    device_state=args.get("device_state"),
+                    fact_type=str(args.get("fact_type", "state")),
                     decisions=args.get("decisions"),
                     supersedes=args.get("supersedes"),
                     next_steps=args.get("next_steps"),
+                    completed_steps=args.get("completed_steps"),
                     files_changed=args.get("files_changed"),
                     status=str(args.get("status", "active")),
                     tier=str(args.get("tier", "episodic")),
                     tags=args.get("tags"),
+                    base_event_id=args.get("base_event_id"),
+                )
+            )
+        if name == "memory_resolve":
+            return _text_result(
+                store.resolve(
+                    project_id=str(args["project_id"]),
+                    current_state=str(args["current_state"]),
+                    summary=args.get("summary"),
+                    decisions=args.get("decisions"),
+                    supersedes=args.get("supersedes"),
+                    next_steps=args.get("next_steps"),
+                    completed_steps=args.get("completed_steps"),
+                    status=str(args.get("status", "active")),
+                    agent=str(args.get("agent", "mcp-client")),
                 )
             )
         if name == "memory_archive":
@@ -137,6 +188,7 @@ def dispatch_tool(store: MemoryStore, name: str, args: dict[str, Any]) -> dict[s
                 store.archive(
                     identifier=str(args["identifier"]),
                     reason=str(args.get("reason", "completed")),
+                    agent=str(args.get("agent", "mcp-client")),
                 )
             )
         return _text_result(f"Unknown tool: {name}", is_error=True)

@@ -1,17 +1,22 @@
-"""Automated tests for obsidian-agent-memory v2.0 (core, adapters, CLI, and MCP stdio)."""
+"""Automated tests for obsidian-agent-memory v3.0 (causal multi-device, HLC, FTS5 zones, adapters, MCP)."""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import shutil
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from obsidian_mem import MANAGED_BEGIN, MANAGED_END  # noqa: E402
+from obsidian_mem import MANAGED_BEGIN, MANAGED_END, STATE_BEGIN, STATE_END  # noqa: E402
 from obsidian_mem.adapters import (  # noqa: E402
     build_agent_registry,
     install_adapter,
@@ -23,7 +28,29 @@ from obsidian_mem.adapters import (  # noqa: E402
     upsert_mcp_toml,
 )
 from obsidian_mem.core import MemoryStore  # noqa: E402
+from obsidian_mem.device import ensure_device_identity, hlc_tick, parse_hlc  # noqa: E402
 from obsidian_mem.mcp_server import handle_request  # noqa: E402
+
+
+def _sync_events(src_mem: Path, dst_mem: Path, only_device: str | None = None) -> None:
+    """Simulate Syncthing copying single-writer _events/<device>/*.jsonl shards one-way."""
+    src_ev = src_mem / "_events"
+    dst_ev = dst_mem / "_events"
+    if not src_ev.is_dir():
+        return
+    for dev_dir in src_ev.iterdir():
+        if not dev_dir.is_dir():
+            continue
+        if only_device and dev_dir.name != only_device:
+            continue
+        target_dir = dst_ev / dev_dir.name
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for shard in dev_dir.glob("*.jsonl"):
+            shutil.copy2(shard, target_dir / shard.name)
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 class TestMemoryStore(unittest.TestCase):
@@ -31,7 +58,14 @@ class TestMemoryStore(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.vault = Path(self.tmp.name) / "MyVault"
         self.vault.mkdir()
-        self.store = MemoryStore(vault_path=self.vault, memory_subdir="AI_Memory")
+        self.index_path = Path(self.tmp.name) / "index.sqlite3"
+        self.store = MemoryStore(
+            vault_path=self.vault,
+            memory_subdir="AI_Memory",
+            device_id="test-host",
+            device_role="workstation-test",
+            index_path=self.index_path,
+        )
         self.store.init(template_dir=REPO_ROOT / "templates" / "AI_Memory")
 
     def tearDown(self) -> None:
@@ -100,7 +134,7 @@ class TestMemoryStore(unittest.TestCase):
     def test_atlas_backward_compatibility(self) -> None:
         legacy_vault = Path(self.tmp.name) / "LegacyVault"
         (legacy_vault / "Atlas" / "AI_Memory").mkdir(parents=True)
-        legacy_store = MemoryStore(vault_path=legacy_vault)
+        legacy_store = MemoryStore(vault_path=legacy_vault, device_id="legacy-host", index_path=self.index_path)
         self.assertEqual(legacy_store.memory_dir, (legacy_vault / "Atlas" / "AI_Memory").resolve())
 
     def test_doctor_flags_windows_path(self) -> None:
@@ -112,6 +146,463 @@ class TestMemoryStore(unittest.TestCase):
         report = self.store.doctor()
         self.assertTrue(report["ok"])
         self.assertEqual(len(report["hardcoded_windows_paths"]), 1)
+
+
+class TestMultiDeviceV3(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.vault_a = self.root / "VaultA"
+        self.vault_b = self.root / "VaultB"
+        self.vault_a.mkdir()
+        self.vault_b.mkdir()
+        self.idx_a = self.root / "idx_a.sqlite3"
+        self.idx_b = self.root / "idx_b.sqlite3"
+        self.store_a = MemoryStore(
+            vault_path=self.vault_a,
+            memory_subdir="AI_Memory",
+            device_id="axioo-hype7",
+            device_role="workstation-daily",
+            index_path=self.idx_a,
+        )
+        self.store_b = MemoryStore(
+            vault_path=self.vault_b,
+            memory_subdir="AI_Memory",
+            device_id="thinkpad-server",
+            device_role="homelab-server-24x7",
+            index_path=self.idx_b,
+        )
+        self.store_a.init(template_dir=REPO_ROOT / "templates" / "AI_Memory")
+        self.store_b.init(template_dir=REPO_ROOT / "templates" / "AI_Memory")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_hlc_clock_skew_monotonic(self) -> None:
+        now_ms = int(time.time() * 1000)
+        hlc_a = hlc_tick(None, "axioo-hype7", now_ms=now_ms)
+        # ThinkPad wall-clock is 10 minutes BEHIND Axioo
+        hlc_b = hlc_tick(hlc_a, "thinkpad-server", now_ms=now_ms - 600_000)
+        self.assertGreater(parse_hlc(hlc_b), parse_hlc(hlc_a))
+        self.assertGreater(hlc_b, hlc_a)
+
+    def test_cloned_config_hardware_guard(self) -> None:
+        cfg_file = self.root / "config.json"
+        id1 = ensure_device_identity(
+            config_path=cfg_file,
+            set_id="axioo-hype7",
+            set_role="workstation-daily",
+            hardware_fp_override="aaaaaaaaaaaa",
+        )
+        self.assertEqual(id1["device_id"], "axioo-hype7")
+        # Copy config to another machine (different hardware fingerprint)
+        id2 = ensure_device_identity(
+            config_path=cfg_file,
+            hardware_fp_override="bbbbbbbbbbbb",
+        )
+        self.assertNotEqual(id2["device_id"], "axioo-hype7")
+        self.assertEqual(id2.get("cloned_config_forked"), "true")
+        self.assertIn("bbbbbb", id2["device_id"])
+
+    def test_two_device_offline_disjoint_merge_byte_identical(self) -> None:
+        t0 = 1_766_500_000_000
+        self.store_a.save(
+            project_id="project-dual",
+            title="Project Dual",
+            summary="Baseline shared architecture.",
+            agent="antigravity",
+            current_state="Shared architecture v3 active.",
+            decisions=["Keep Python stdlib only."],
+            now_ms=t0,
+        )
+        _sync_events(self.store_a.memory_dir, self.store_b.memory_dir)
+        self.store_b.reconcile()
+
+        # Both go offline and update disjoint device_state + additive decisions
+        self.store_a.save(
+            project_id="project-dual",
+            summary="Updated Axioo local state.",
+            agent="antigravity",
+            device_state="Axioo path: /home/nail/projects/demo, Hyprland active.",
+            decisions=["Axioo handles GitHub backups."],
+            now_ms=t0 + 10_000,
+        )
+        self.store_b.save(
+            project_id="project-dual",
+            summary="Updated ThinkPad local state.",
+            agent="hermes",
+            device_state="ThinkPad server: 17 Docker containers Up on /mnt/adata.",
+            decisions=["ThinkPad runs Syncthing hub 24/7."],
+            now_ms=t0 + 12_000,
+        )
+
+        # Exchange event streams
+        _sync_events(self.store_a.memory_dir, self.store_b.memory_dir)
+        _sync_events(self.store_b.memory_dir, self.store_a.memory_dir)
+        res_a = self.store_a.reconcile()
+        res_b = self.store_b.reconcile()
+
+        self.assertEqual(res_a["unresolved_conflicts"], [])
+        self.assertEqual(res_b["unresolved_conflicts"], [])
+
+        note_a = self.store_a.memory_dir / "02_Projects_Episodic" / "Project_Dual.md"
+        note_b = self.store_b.memory_dir / "02_Projects_Episodic" / "Project_Dual.md"
+        self.assertEqual(_sha256_file(note_a), _sha256_file(note_b))
+        self.assertEqual(_sha256_file(self.store_a.router_path), _sha256_file(self.store_b.router_path))
+
+        text = note_a.read_text(encoding="utf-8")
+        self.assertIn("### [device:axioo-hype7]", text)
+        self.assertIn("### [device:thinkpad-server]", text)
+        self.assertIn("Axioo handles GitHub backups.", text)
+        self.assertIn("ThinkPad runs Syncthing hub 24/7.", text)
+        self.assertIn("Shared architecture v3 active.", text)
+
+    def test_partial_update_preserves_state_and_bitemporal_supersedes(self) -> None:
+        self.store_a.save(
+            project_id="project-patch",
+            title="Project Patch",
+            summary="Initial setup.",
+            agent="codex",
+            current_state="Core API deployed on port 8080 with SQLite WAL.",
+            decisions=["Use SQLite WAL mode.", "Bind admin UI to localhost only."],
+            next_steps=["Add integration tests.", "Configure TLS proxy."],
+        )
+        # Partial save: omit current_state, decisions, next_steps
+        self.store_a.save(
+            project_id="project-patch",
+            summary="Minor docs tweak.",
+            agent="antigravity",
+        )
+        note = self.store_a.read("project-patch")["body"]
+        self.assertIn("Core API deployed on port 8080 with SQLite WAL.", note)
+        self.assertIn("Use SQLite WAL mode.", note)
+        self.assertIn("Add integration tests.", note)
+
+        # Supersede one decision and complete one step
+        self.store_a.save(
+            project_id="project-patch",
+            summary="Migrated DB and finished tests.",
+            agent="codex",
+            decisions=["Use PostgreSQL 16."],
+            supersedes=["Use SQLite WAL mode."],
+            completed_steps=["Add integration tests."],
+        )
+        state_slot = self.store_a.read("project-patch")["body"].split(STATE_END, 1)[0]
+        self.assertIn("Use PostgreSQL 16.", state_slot)
+        self.assertIn("Bind admin UI to localhost only.", state_slot)
+        self.assertNotIn("Use SQLite WAL mode.", state_slot)
+        self.assertIn("Configure TLS proxy.", state_slot)
+        self.assertNotIn("Add integration tests.", state_slot)
+
+    def test_three_way_n_branch_conflict_and_octopus_resolve(self) -> None:
+        t0 = 1_766_500_000_000
+        self.store_a.save(
+            project_id="project-nway",
+            title="Project NWay",
+            summary="Base.",
+            agent="antigravity",
+            current_state="Initial truth.",
+            now_ms=t0,
+        )
+        base_head = self.store_a.read("project-nway")["head_events"][0]
+        _sync_events(self.store_a.memory_dir, self.store_b.memory_dir)
+        self.store_b.reconcile()
+
+        # Branch 1: Axioo updates global state
+        self.store_a.save(
+            project_id="project-nway",
+            summary="Axioo says X.",
+            agent="antigravity",
+            current_state="Architecture X chosen on Axioo.",
+            base_event_id=base_head,
+            now_ms=t0 + 1000,
+        )
+        # Branch 2: ThinkPad updates global state concurrently
+        self.store_b.save(
+            project_id="project-nway",
+            summary="ThinkPad says Y.",
+            agent="hermes",
+            current_state="Architecture Y chosen on ThinkPad.",
+            base_event_id=base_head,
+            now_ms=t0 + 2000,
+        )
+        # Branch 3: Direct Markdown edit (simulated phone edit) branched from base_head
+        store_c_vault = self.root / "VaultC"
+        store_c_vault.mkdir()
+        store_c = MemoryStore(
+            vault_path=store_c_vault,
+            memory_subdir="AI_Memory",
+            device_id="edge-node",
+            index_path=self.root / "idx_c.sqlite3",
+        )
+        store_c.init(template_dir=REPO_ROOT / "templates" / "AI_Memory")
+        # Copy only base event from store_a before Axioo's branch
+        base_shard_a = next((self.store_a.memory_dir / "_events" / "axioo-hype7").glob("*.jsonl"))
+        first_line = base_shard_a.read_text(encoding="utf-8").splitlines()[0] + "\n"
+        c_ev_dir = store_c.memory_dir / "_events" / "axioo-hype7"
+        c_ev_dir.mkdir(parents=True, exist_ok=True)
+        (c_ev_dir / base_shard_a.name).write_text(first_line, encoding="utf-8")
+        store_c.reconcile()
+        c_note = store_c.memory_dir / "02_Projects_Episodic" / "Project_NWay.md"
+        c_text = c_note.read_text(encoding="utf-8").replace(
+            "Initial truth.",
+            "Architecture Z edited directly in Markdown.",
+        )
+        c_note.write_text(c_text, encoding="utf-8")
+        rec_c = store_c.reconcile()
+        self.assertEqual(len(rec_c["promoted_human_edits"]), 1)
+
+        # Converge all 3 streams into Axioo (each peer sends its own single-writer shard)
+        _sync_events(self.store_b.memory_dir, self.store_a.memory_dir, only_device="thinkpad-server")
+        _sync_events(store_c.memory_dir, self.store_a.memory_dir, only_device="edge-node")
+        self.store_a.reconcile()
+
+        rd = self.store_a.read("project-nway")
+        self.assertTrue(rd["has_conflict"])
+        self.assertEqual(len(rd["conflicts"]), 3)
+        self.assertIn("UNRESOLVED MULTI-DEVICE CONFLICT (3 concurrent branches)", rd["body"])
+        self.assertIn("origin:markdown-direct", rd["body"])
+        self.assertIn("conflict", self.store_a.read_router())
+
+        # Octopus-merge resolve all 3 branches
+        resolved = self.store_a.resolve(
+            "project-nway",
+            current_state="Unified Architecture XYZ approved.",
+            agent="antigravity",
+        )
+        self.assertEqual(len(resolved["merged_parents"]), 3)
+        self.assertFalse(resolved["has_conflict"])
+        rd_after = self.store_a.read("project-nway")
+        self.assertFalse(rd_after["has_conflict"])
+        self.assertIn("Unified Architecture XYZ approved.", rd_after["body"])
+        self.assertNotIn("UNRESOLVED MULTI-DEVICE CONFLICT", rd_after["body"])
+
+    def test_markdown_direct_provenance_and_dual_detection_coalescing(self) -> None:
+        t0 = 1_766_500_000_000
+        self.store_a.save(
+            project_id="project-mobile",
+            title="Project Mobile",
+            summary="Created.",
+            agent="antigravity",
+            current_state="Original text.",
+            now_ms=t0,
+        )
+        _sync_events(self.store_a.memory_dir, self.store_b.memory_dir)
+        self.store_b.reconcile()
+
+        # Simulate Obsidian Mobile (HP) editing the Markdown file directly and syncing to BOTH laptops
+        note_a = self.store_a.memory_dir / "02_Projects_Episodic" / "Project_Mobile.md"
+        note_b = self.store_b.memory_dir / "02_Projects_Episodic" / "Project_Mobile.md"
+        edited = note_a.read_text(encoding="utf-8").replace("Original text.", "Edited from phone.")
+        note_a.write_text(edited, encoding="utf-8")
+        note_b.write_text(edited, encoding="utf-8")
+
+        rec_a = self.store_a.reconcile()
+        rec_b = self.store_b.reconcile()
+        self.assertEqual(len(rec_a["promoted_human_edits"]), 1)
+        self.assertEqual(len(rec_b["promoted_human_edits"]), 1)
+
+        # Verify honest provenance: origin=markdown-direct, detected_by=host, device_id=None
+        raw_b_events = self.store_b.event_log.load_all()["by_project"]["project-mobile"]
+        human_b = [e for e in raw_b_events if e["op"] == "HUMAN_EDIT"][0]
+        self.assertEqual(human_b["origin"], "markdown-direct")
+        self.assertIsNone(human_b["device_id"])
+        self.assertEqual(human_b["detected_by"], "thinkpad-server")
+
+        # Now exchange event shards -> dual-detection coalesces cleanly with ZERO conflict
+        _sync_events(self.store_a.memory_dir, self.store_b.memory_dir)
+        _sync_events(self.store_b.memory_dir, self.store_a.memory_dir)
+        self.store_a.reconcile()
+        self.store_b.reconcile()
+
+        rd_a = self.store_a.read("project-mobile")
+        self.assertFalse(rd_a["has_conflict"])
+        self.assertEqual(len(rd_a["conflicts"]), 0)
+        self.assertIn("origin:markdown-direct", rd_a["body"])
+        self.assertIn("Edited from phone.", rd_a["body"])
+        self.assertEqual(_sha256_file(note_a), _sha256_file(note_b))
+
+    def test_zone_separated_fts5_blocks_anachronistic_history(self) -> None:
+        self.store_a.save(
+            project_id="project-homelab",
+            title="Project Homelab",
+            summary="Legacy Axioo Docker server.",
+            agent="antigravity",
+            current_state="Axioo runs Docker 24/7 as primary server.",
+            decisions=["Axioo hosts Jellyfin and Immich."],
+        )
+        self.store_a.save(
+            project_id="project-homelab",
+            summary="Migrated homelab server to ThinkPad.",
+            agent="antigravity",
+            current_state="ThinkPad runs Docker 24/7; Axioo is daily workstation only.",
+            decisions=["ThinkPad hosts Jellyfin and Immich."],
+            supersedes=["Axioo hosts Jellyfin and Immich."],
+        )
+        # Default search excludes Session History / superseded decisions
+        default_hits = self.store_a.search("Axioo hosts Jellyfin")
+        for hit in default_hits:
+            self.assertNotEqual(hit["zone"], "history_superseded")
+            self.assertNotIn("Axioo hosts Jellyfin", hit["excerpt"])
+
+        # Opt-in include_history=True surfaces historical record tagged explicitly
+        hist_hits = self.store_a.search("Axioo hosts Jellyfin", include_history=True)
+        zones = {h["zone"] for h in hist_hits}
+        self.assertIn("history_superseded", zones)
+
+    def test_sync_conflict_quarantine_and_router_auto_heal(self) -> None:
+        self.store_a.save(
+            project_id="project-sync",
+            title="Project Sync",
+            summary="Synced note.",
+            agent="antigravity",
+            current_state="Clean state.",
+        )
+        note_path = self.store_a.memory_dir / "02_Projects_Episodic" / "Project_Sync.md"
+        # Add unmanaged human prose identical in both main and conflict copies
+        text = note_path.read_text(encoding="utf-8") + "\n## Manual Notes\nKeep me.\n"
+        note_path.write_text(text, encoding="utf-8")
+        conflict_note = self.store_a.memory_dir / "02_Projects_Episodic" / "Project_Sync.sync-conflict-20261223-120000-ABC.md"
+        conflict_note.write_text(text.replace("Clean state.", "xyzzyconflict999"), encoding="utf-8")
+        router_conflict = self.store_a.memory_dir / "00_MEMORY_ROUTER.sync-conflict-20261223-120000-ABC.md"
+        router_conflict.write_text("stale router conflict", encoding="utf-8")
+
+        # Excluded from search even before reconcile
+        self.assertEqual(self.store_a.search("xyzzyconflict999"), [])
+        self.assertNotIn("sync-conflict", self.store_a.read_router())
+
+        rec = self.store_a.reconcile()
+        self.assertEqual(len(rec["sync_conflicts_healed"]), 2)
+        self.assertFalse(router_conflict.exists())
+        self.assertFalse(conflict_note.exists())
+        self.assertIn("Keep me.", note_path.read_text(encoding="utf-8"))
+        self.assertTrue((self.store_a.memory_dir / ".quarantine_resolved").is_dir())
+
+    def test_stale_read_base_event_id_catches_concurrent_overwrite(self) -> None:
+        r1 = self.store_a.save(
+            project_id="project-stale",
+            title="Project Stale",
+            summary="v1",
+            agent="codex",
+            current_state="State v1.",
+        )
+        head_1 = r1["event_id"]
+        _sync_events(self.store_a.memory_dir, self.store_b.memory_dir)
+        self.store_b.reconcile()
+
+        # ThinkPad saves v2 and syncs to Axioo BEFORE Axioo's slow agent saves
+        self.store_b.save(
+            project_id="project-stale",
+            summary="v2 from ThinkPad",
+            agent="hermes",
+            current_state="State v2 from ThinkPad.",
+        )
+        _sync_events(self.store_b.memory_dir, self.store_a.memory_dir)
+        self.store_a.reconcile()
+
+        # Axioo's agent saves using its stale base_event_id=head_1
+        r_stale = self.store_a.save(
+            project_id="project-stale",
+            summary="v2 from stale Axioo",
+            agent="antigravity",
+            current_state="State v2 from stale Axioo.",
+            base_event_id=head_1,
+        )
+        self.assertTrue(r_stale["has_conflict"])
+        self.assertEqual(len(r_stale["conflicts"]), 2)
+
+    def test_offline_duplicate_add_and_concurrent_archive_vs_update(self) -> None:
+        t0 = 1_766_500_000_000
+        self.store_a.save(
+            project_id="shared-new",
+            title="Shared Name Alpha",
+            summary="Created on A",
+            current_state="State from A.",
+            now_ms=t0,
+        )
+        self.store_b.save(
+            project_id="shared-new",
+            title="Shared Name Beta",
+            summary="Created on B",
+            current_state="State from B.",
+            now_ms=t0 + 500,
+        )
+        # Simulate Syncthing delivering both the peer's event shard and peer's duplicate-named .md file
+        dup_src = self.store_b.memory_dir / "02_Projects_Episodic" / "Project_Shared_Name_Beta.md"
+        dup_dst = self.store_a.memory_dir / "02_Projects_Episodic" / "Project_Shared_Name_Beta.md"
+        shutil.copy2(dup_src, dup_dst)
+        _sync_events(self.store_b.memory_dir, self.store_a.memory_dir, only_device="thinkpad-server")
+        rec = self.store_a.reconcile()
+        self.assertEqual(len(rec["quarantined_duplicates"]), 1)
+        self.assertTrue(self.store_a.read("shared-new")["has_conflict"])
+
+        # Resolve first, then test concurrent ARCHIVE vs UPDATE (Update-Wins)
+        res = self.store_a.resolve("shared-new", current_state="Canonical state.")
+        _sync_events(self.store_a.memory_dir, self.store_b.memory_dir, only_device="axioo-hype7")
+        self.store_b.reconcile()
+
+        self.store_a.archive("shared-new", reason="thought-done")
+        self.store_b.save(
+            project_id="shared-new",
+            summary="Still actively working",
+            current_state="New active milestone.",
+            base_event_id=res["event_id"],
+        )
+        _sync_events(self.store_b.memory_dir, self.store_a.memory_dir, only_device="thinkpad-server")
+        self.store_a.reconcile()
+
+        # Update-Wins keeps file in 02_Projects_Episodic with conflict notice
+        rd = self.store_a.read("shared-new")
+        self.assertIn("02_Projects_Episodic", rd["relative_path"])
+        self.assertTrue(rd["has_conflict"])
+
+    def test_corrupt_jsonl_line_resilience_and_windows_backslash_regression(self) -> None:
+        self.store_a.save(
+            project_id="project-win-paths",
+            title="Win Paths",
+            summary=r"Tracks C:\Users\nailul\Documents",
+            current_state=r"Legacy path was C:\Users\nailul\Vault",
+            decisions=[r"Replace C:\Users\nailul\App with ~/projects/app"],
+            next_steps=[r"Verify no C:\Users\nailul refs remain"],
+        )
+        shard = next((self.store_a.memory_dir / "_events" / "axioo-hype7").glob("*.jsonl"))
+        with open(shard, "a", encoding="utf-8") as fh:
+            fh.write("{corrupt truncated json\n")
+
+        # Must not crash read/search/router
+        self.assertIn("Win Paths", self.store_a.read("project-win-paths")["content"])
+        self.assertTrue(len(self.store_a.search("nailul")) >= 1)
+        doc = self.store_a.doctor()
+        self.assertFalse(doc["ok"])
+        self.assertEqual(len(doc["corrupt_event_lines"]), 1)
+
+    def test_atlas_env_vault_root_and_mcp_v3_flow(self) -> None:
+        legacy_vault = self.root / "EnvVault"
+        mem_dir = legacy_vault / "Atlas" / "AI_Memory"
+        mem_dir.mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"OBSIDIAN_MEMORY_DIR": str(mem_dir)}):
+            st = MemoryStore(device_id="env-host", index_path=self.root / "env_idx.sqlite3")
+            self.assertEqual(st.vault_path, legacy_vault.resolve())
+            st.init(template_dir=REPO_ROOT / "templates" / "AI_Memory")
+            st.save(project_id="env-proj", summary="Test MCP v3.")
+            router_resp = handle_request(
+                st,
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "memory_router", "arguments": {}}},
+            )
+            self.assertIn("[RUNTIME CONTEXT]", router_resp["result"]["content"][0]["text"])
+            self.assertIn("current_device: env-host", router_resp["result"]["content"][0]["text"])
+            search_resp = handle_request(
+                st,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "memory_search", "arguments": {"query": "env-proj"}},
+                },
+            )
+            payload = json.loads(search_resp["result"]["content"][0]["text"])
+            self.assertIn("runtime_context", payload)
+            self.assertTrue(len(payload["results"]) >= 1)
 
 
 class TestAdapters(unittest.TestCase):
@@ -172,7 +663,12 @@ class TestMCPServer(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             vault = Path(tmp) / "Vault"
             vault.mkdir()
-            store = MemoryStore(vault_path=vault, memory_subdir="AI_Memory")
+            store = MemoryStore(
+                vault_path=vault,
+                memory_subdir="AI_Memory",
+                device_id="mcp-host",
+                index_path=Path(tmp) / "mcp_idx.sqlite3",
+            )
             store.init(template_dir=REPO_ROOT / "templates" / "AI_Memory")
 
             init_resp = handle_request(store, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
@@ -180,7 +676,16 @@ class TestMCPServer(unittest.TestCase):
 
             tools_resp = handle_request(store, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
             tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
-            self.assertTrue({"memory_router", "memory_search", "memory_read", "memory_save", "memory_archive"}.issubset(tool_names))
+            self.assertTrue(
+                {
+                    "memory_router",
+                    "memory_search",
+                    "memory_read",
+                    "memory_save",
+                    "memory_resolve",
+                    "memory_archive",
+                }.issubset(tool_names)
+            )
 
             save_resp = handle_request(
                 store,

@@ -1,4 +1,4 @@
-"""Unified CLI for obsidian-agent-memory v2.0."""
+"""Unified CLI for obsidian-agent-memory v3.0 (Causal Bi-Temporal Multi-Device)."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from .adapters import (
     uninstall_adapter,
 )
 from .core import MemoryStore, load_config, save_config
+from .device import ensure_device_identity
 from .mcp_server import serve_stdio
 
 
@@ -54,17 +55,40 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_device(args: argparse.Namespace) -> int:
+    ident = ensure_device_identity(
+        set_id=args.set_id,
+        set_role=args.set_role,
+        persist=True,
+    )
+    _emit(ident, as_json=True)
+    return 0
+
+
 def cmd_install(args: argparse.Namespace) -> int:
     repo_root = _repo_root()
     store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
     if args.init_vault or not store.memory_dir.exists():
         store.init(template_dir=repo_root / "templates" / "AI_Memory")
 
+    ident = ensure_device_identity(
+        set_id=args.device_id,
+        set_role=args.device_role,
+        persist=True,
+    )
+
     cfg = load_config()
     cfg["vault_path"] = str(store.vault_path)
     cfg["memory_dir"] = str(store.memory_dir)
-    cfg["memory_subdir"] = str(store.memory_dir.relative_to(store.vault_path)) if store.memory_dir.is_relative_to(store.vault_path) else ""
+    cfg["memory_subdir"] = (
+        str(store.memory_dir.relative_to(store.vault_path))
+        if store.memory_dir.is_relative_to(store.vault_path)
+        else ""
+    )
     cfg["repo_root"] = str(repo_root)
+    cfg["device_id"] = ident["device_id"]
+    cfg["device_role"] = ident["device_role"]
+    cfg["hardware_fingerprint"] = ident["hardware_fingerprint"]
     save_config(cfg)
 
     sop_path = store.memory_dir / "04_Workflows_Procedural" / "SOP_Memory_Operations.md"
@@ -110,6 +134,8 @@ def cmd_install(args: argparse.Namespace) -> int:
     _emit(
         {
             "version": __version__,
+            "device_id": ident["device_id"],
+            "device_role": ident["device_role"],
             "vault_path": str(store.vault_path),
             "memory_dir": str(store.memory_dir),
             "cli_shim": shim,
@@ -142,13 +168,22 @@ def cmd_router(args: argparse.Namespace) -> int:
     store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
     if args.rebuild:
         store.rebuild_router()
-    _emit(store.read_router(), as_json=False)
+    text = store.read_router()
+    if args.with_context:
+        text = store.format_runtime_context() + "\n\n---\n\n" + text
+    _emit(text, as_json=False)
     return 0
 
 
 def cmd_search(args: argparse.Namespace) -> int:
     store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
-    res = store.search(args.query, limit=args.limit, include_archive=args.include_archive)
+    res = store.search(
+        args.query,
+        limit=args.limit,
+        include_archive=args.include_archive,
+        include_history=args.include_history,
+        device_filter=args.device,
+    )
     _emit(res, as_json=True)
     return 0
 
@@ -156,7 +191,13 @@ def cmd_search(args: argparse.Namespace) -> int:
 def cmd_read(args: argparse.Namespace) -> int:
     store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
     res = store.read(args.identifier)
-    _emit(res if args.json else res["content"], as_json=args.json)
+    if args.json:
+        _emit(res, as_json=True)
+        return 0
+    text = res["content"]
+    if args.with_context:
+        text = res["runtime_context"] + "\n\n---\n\n" + text
+    _emit(text, as_json=False)
     return 0
 
 
@@ -168,21 +209,56 @@ def cmd_save(args: argparse.Namespace) -> int:
         summary=args.summary,
         agent=args.agent,
         current_state=args.current_state,
+        device_state=args.device_state,
+        fact_type=args.fact_type,
         decisions=args.decision,
         supersedes=args.supersedes,
         next_steps=args.next_step,
+        completed_steps=args.completed_step,
         files_changed=args.file,
         status=args.status,
         tier=args.tier,
         tags=args.tag,
+        base_event_id=args.base_event_id,
     )
+    _emit(res, as_json=True)
+    return 0
+
+
+def cmd_resolve(args: argparse.Namespace) -> int:
+    store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
+    res = store.resolve(
+        project_id=args.project_id,
+        current_state=args.current_state,
+        summary=args.summary,
+        decisions=args.decision,
+        supersedes=args.supersedes,
+        next_steps=args.next_step,
+        completed_steps=args.completed_step,
+        status=args.status,
+        agent=args.agent,
+    )
+    _emit(res, as_json=True)
+    return 0
+
+
+def cmd_reconcile(args: argparse.Namespace) -> int:
+    store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
+    res = store.reconcile()
+    _emit(res, as_json=True)
+    return 0
+
+
+def cmd_migrate(args: argparse.Namespace) -> int:
+    store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
+    res = store.migrate(dry_run=args.dry_run)
     _emit(res, as_json=True)
     return 0
 
 
 def cmd_archive(args: argparse.Namespace) -> int:
     store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
-    res = store.archive(args.identifier, reason=args.reason)
+    res = store.archive(args.identifier, reason=args.reason, agent=args.agent)
     _emit(res, as_json=True)
     return 0
 
@@ -210,8 +286,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_init = sub.add_parser("init", help="Initialize memory folder layout in an Obsidian vault.")
     p_init.set_defaults(func=cmd_init)
 
+    p_dev = sub.add_parser("device", help="View or configure this host's hardware-bound device identity.")
+    p_dev.add_argument("--set-id", help="Set canonical device slug (e.g. axioo-hype7, thinkpad-server).")
+    p_dev.add_argument("--set-role", help="Set device role (e.g. workstation-daily, homelab-server-24x7).")
+    p_dev.set_defaults(func=cmd_device)
+
     p_install = sub.add_parser("install", help="Install rules, skills, CLI shim, and MCP config across agents.")
     p_install.add_argument("--agents", default="auto", help="auto | all | comma-separated agent names.")
+    p_install.add_argument("--device-id", help="Optional device_id to stamp in local config.")
+    p_install.add_argument("--device-role", help="Optional device_role to stamp in local config.")
     p_install.add_argument("--init-vault", action="store_true", help="Initialize starter files if missing.")
     p_install.add_argument("--no-mcp", action="store_true", help="Skip MCP server registration.")
     p_install.add_argument("--no-cli-shim", action="store_true", help="Skip ~/.local/bin/obsidian-mem shim.")
@@ -226,45 +309,73 @@ def build_parser() -> argparse.ArgumentParser:
     p_un.add_argument("--agents", default="auto", help="auto | all | comma-separated agent names.")
     p_un.set_defaults(func=cmd_uninstall)
 
-    p_status = sub.add_parser("status", help="Show vault and detected agent status.")
+    p_status = sub.add_parser("status", help="Show vault, device identity, sync conflicts, and detected agents.")
     p_status.set_defaults(func=cmd_status)
 
     p_router = sub.add_parser("router", help="Print (or rebuild) 00_MEMORY_ROUTER.md.")
-    p_router.add_argument("--rebuild", action="store_true", help="Regenerate router from YAML frontmatter.")
+    p_router.add_argument("--rebuild", action="store_true", help="Regenerate router from YAML frontmatter + events.")
+    p_router.add_argument("--with-context", action="store_true", help="Prepend [RUNTIME CONTEXT] grounding header.")
     p_router.set_defaults(func=cmd_router)
 
-    p_search = sub.add_parser("search", help="Search memory notes with SQLite FTS5.")
+    p_search = sub.add_parser("search", help="Search active memory zones with zone-separated SQLite FTS5.")
     p_search.add_argument("query")
     p_search.add_argument("--limit", type=int, default=8)
     p_search.add_argument("--include-archive", action="store_true")
+    p_search.add_argument("--include-history", action="store_true", help="Also search Session History & superseded decisions.")
+    p_search.add_argument("--device", help="Filter device_state hits to a specific device_id.")
     p_search.set_defaults(func=cmd_search)
 
     p_read = sub.add_parser("read", help="Read a memory note by id or filename.")
     p_read.add_argument("identifier")
     p_read.add_argument("--json", action="store_true")
+    p_read.add_argument("--with-context", action="store_true", help="Prepend [RUNTIME CONTEXT] grounding header.")
     p_read.set_defaults(func=cmd_read)
 
-    p_save = sub.add_parser("save", help="Save/update a memory note (ADD/UPDATE/NOOP).")
+    p_save = sub.add_parser("save", help="Save/update a memory note via causal single-writer event log.")
     p_save.add_argument("--project-id", required=True)
     p_save.add_argument("--title")
     p_save.add_argument("--summary", required=True)
     p_save.add_argument("--agent", default="cli")
-    p_save.add_argument("--current-state")
+    p_save.add_argument("--current-state", help="Global truth snapshot (omitting preserves previous global state).")
+    p_save.add_argument("--device-state", help="Local state snapshot scoped strictly to this host.")
+    p_save.add_argument("--fact-type", choices=["decision", "state", "telemetry"], default="state")
     p_save.add_argument("--decision", action="append", default=[])
     p_save.add_argument("--supersedes", action="append", default=[])
     p_save.add_argument("--next-step", action="append", default=[])
+    p_save.add_argument("--completed-step", action="append", default=[])
     p_save.add_argument("--file", action="append", default=[])
     p_save.add_argument("--status", default="active")
     p_save.add_argument("--tier", choices=["profile", "episodic", "semantic", "procedural"], default="episodic")
     p_save.add_argument("--tag", action="append", default=[])
+    p_save.add_argument("--base-event-id", help="Optional causal head observed during read (stale-read guard).")
     p_save.set_defaults(func=cmd_save)
 
-    p_arch = sub.add_parser("archive", help="Archive a note into 05_Archive/.")
+    p_res = sub.add_parser("resolve", help="Resolve N-way concurrent multi-device conflict branches.")
+    p_res.add_argument("project_id")
+    p_res.add_argument("--current-state", required=True)
+    p_res.add_argument("--summary")
+    p_res.add_argument("--decision", action="append", default=[])
+    p_res.add_argument("--supersedes", action="append", default=[])
+    p_res.add_argument("--next-step", action="append", default=[])
+    p_res.add_argument("--completed-step", action="append", default=[])
+    p_res.add_argument("--status", default="active")
+    p_res.add_argument("--agent", default="cli")
+    p_res.set_defaults(func=cmd_resolve)
+
+    p_rec = sub.add_parser("reconcile", help="Reconcile peer event streams, human edits, and conflict files.")
+    p_rec.set_defaults(func=cmd_reconcile)
+
+    p_mig = sub.add_parser("migrate", help="Non-destructively wrap legacy notes and emit GENESIS events.")
+    p_mig.add_argument("--dry-run", action="store_true")
+    p_mig.set_defaults(func=cmd_migrate)
+
+    p_arch = sub.add_parser("archive", help="Archive a note into 05_Archive/ via causal event.")
     p_arch.add_argument("identifier")
     p_arch.add_argument("--reason", default="completed")
+    p_arch.add_argument("--agent", default="cli")
     p_arch.set_defaults(func=cmd_archive)
 
-    p_doc = sub.add_parser("doctor", help="Validate vault health, duplicate IDs, and hardcoded paths.")
+    p_doc = sub.add_parser("doctor", help="Validate vault health, conflicts, JSONL integrity, and paths.")
     p_doc.set_defaults(func=cmd_doctor)
 
     p_mcp = sub.add_parser("mcp", help="Run the zero-dependency MCP server over stdio.")

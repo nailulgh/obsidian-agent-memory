@@ -1,4 +1,4 @@
-"""Core Markdown memory store with YAML frontmatter, atomic writes, locking, and FTS5 search."""
+"""Core Markdown memory store with causal event-sourcing, zone-separated FTS5, and conflict safety."""
 
 from __future__ import annotations
 
@@ -24,6 +24,25 @@ try:
 except ImportError:  # pragma: no cover - POSIX fallback
     msvcrt = None  # type: ignore[assignment]
 
+from . import HISTORY_BEGIN, HISTORY_END, STATE_BEGIN, STATE_END
+from .device import (
+    CONFIG_FILE,
+    ensure_device_identity,
+    hlc_max,
+    hlc_tick,
+    hlc_to_date,
+    hlc_to_iso_utc,
+    parse_hlc,
+)
+from .events import (
+    EVENTS_DIRNAME,
+    EventLog,
+    _norm_text,
+    compute_edit_fingerprint,
+    make_event_id,
+    reduce_project_events,
+)
+
 
 TIER_DIRS = {
     "profile": "01_User_Profile",
@@ -34,17 +53,29 @@ TIER_DIRS = {
     "templates": "templates",
 }
 
-CONFIG_DIR = Path.home() / ".config" / "obsidian-agent-memory"
-CONFIG_FILE = CONFIG_DIR / "config.json"
 CACHE_DIR = Path.home() / ".cache" / "obsidian-agent-memory"
 INDEX_FILE = CACHE_DIR / "index.sqlite3"
+QUARANTINE_DIRNAME = ".quarantine_resolved"
 
 CURRENT_STATE_HEADER = "## Current State & Active Decisions"
+DEVICE_STATES_HEADER = "## Device States"
 SESSION_LOG_HEADER = "## Session History"
+V3_LOG_MARKER = "<!-- ai-memory:v3-log -->"
+HEADS_MARKER_RE = re.compile(r"<!--\s*ai-memory:heads\s+([^>]*?)\s*-->")
+CONFLICT_FILENAME_TOKEN = ".sync-conflict-"
+STALE_TELEMETRY_HOURS = 24.0
 
 
 def today_iso() -> str:
     return _dt.date.today().isoformat()
+
+
+def _sha256_short(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _sha256_full(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def slugify(value: str) -> str:
@@ -62,25 +93,34 @@ def safe_filename(title: str, prefix: str = "Project_") -> str:
     return f"{cleaned}.md"
 
 
-def load_config() -> dict[str, Any]:
-    if not CONFIG_FILE.exists():
+def load_config(config_path: Path | None = None) -> dict[str, Any]:
+    path = config_path or CONFIG_FILE
+    if not path.exists():
         return {}
     try:
-        return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError):
         return {}
 
 
-def save_config(cfg: dict[str, Any]) -> None:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(CONFIG_FILE, json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
+def save_config(cfg: dict[str, Any], config_path: Path | None = None) -> None:
+    path = config_path or CONFIG_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
+
+
+def _vault_root_from_memory_dir(mem: Path) -> Path:
+    if mem.name == "AI_Memory" and mem.parent.name == "Atlas":
+        return mem.parent.parent
+    return mem.parent
 
 
 def resolve_memory_dir(
     vault_path: str | Path | None = None,
     memory_subdir: str | None = None,
 ) -> tuple[Path, Path]:
-    """Return (vault_root, memory_dir) with backward compatibility for Atlas/AI_Memory."""
+    """Return (vault_root, memory_dir) with accurate Atlas/AI_Memory root resolution."""
     env_vault = os.environ.get("OBSIDIAN_VAULT_PATH")
     env_mem = os.environ.get("OBSIDIAN_MEMORY_DIR")
     cfg = load_config()
@@ -89,7 +129,7 @@ def resolve_memory_dir(
         vault = Path(vault_path).expanduser().resolve()
     elif env_mem:
         mem = Path(env_mem).expanduser().resolve()
-        return mem.parent, mem
+        return _vault_root_from_memory_dir(mem), mem
     elif env_vault:
         vault = Path(env_vault).expanduser().resolve()
     elif cfg.get("vault_path"):
@@ -131,6 +171,18 @@ def atomic_write_text(path: Path, content: str) -> None:
         raise
 
 
+def write_if_changed(path: Path, content: str) -> bool:
+    """Write only when UTF-8 bytes differ, avoiding Syncthing mtime ping-pong."""
+    if path.exists():
+        try:
+            if path.read_text(encoding="utf-8") == content:
+                return False
+        except OSError:
+            pass
+    atomic_write_text(path, content)
+    return True
+
+
 @contextlib.contextmanager
 def file_lock(lock_path: Path):
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -155,7 +207,8 @@ def _parse_scalar(raw: str) -> Any:
     if val == "":
         return ""
     if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
-        return val[1:-1]
+        inner = val[1:-1]
+        return inner.replace('\\"', '"').replace("\\\\", "\\")
     if val.lower() == "true":
         return True
     if val.lower() == "false":
@@ -209,7 +262,7 @@ def _format_yaml_value(value: Any) -> str:
     if isinstance(value, (int, float)):
         return str(value)
     text = str(value)
-    if "\n" in text or ":" in text or '"' in text or text.startswith("[") or text.startswith("#"):
+    if "\n" in text or ":" in text or '"' in text or "\\" in text or text.startswith("[") or text.startswith("#"):
         escaped = text.replace("\\", "\\\\").replace('"', '\\"')
         return f'"{escaped}"'
     return f'"{text}"'
@@ -239,13 +292,360 @@ def _ensure_tier_dirs(memory_dir: Path) -> None:
         (memory_dir / rel).mkdir(parents=True, exist_ok=True)
 
 
-class MemoryStore:
-    """Thread/process-safe Markdown memory store backed by an optional SQLite FTS5 index."""
+def _extract_slot(body: str, begin: str, end: str) -> str | None:
+    start_idx = body.find(begin)
+    if start_idx == -1:
+        return None
+    end_idx = body.find(end, start_idx + len(begin))
+    if end_idx == -1:
+        return None
+    return body[start_idx + len(begin) : end_idx].strip("\n")
 
-    def __init__(self, vault_path: str | Path | None = None, memory_subdir: str | None = None):
+
+def _strip_managed_slots(body: str) -> str:
+    """Return unmanaged human Markdown outside STATE and HISTORY slot anchors."""
+    result = body
+    for begin, end in ((STATE_BEGIN, STATE_END), (HISTORY_BEGIN, HISTORY_END)):
+        pat = re.compile(re.escape(begin) + r".*?" + re.escape(end), re.DOTALL)
+        result = pat.sub(lambda _: "", result)
+    # Normalize blank lines for comparison
+    lines = [ln.rstrip() for ln in result.splitlines()]
+    return "\n".join(ln for ln in lines if ln != "").strip()
+
+
+def _parse_state_block(block_text: str) -> dict[str, Any]:
+    """Parse structured fields out of a STATE slot or legacy Current State section."""
+    cleaned = HEADS_MARKER_RE.sub(lambda _: "", block_text)
+    lines = cleaned.splitlines()
+    # Drop warning callout lines if present
+    filtered: list[str] = []
+    in_callout = False
+    for ln in lines:
+        if ln.startswith("> [!WARNING] UNRESOLVED MULTI-DEVICE CONFLICT"):
+            in_callout = True
+            continue
+        if in_callout:
+            if ln.startswith(">"):
+                continue
+            in_callout = False
+        filtered.append(ln)
+
+    text = "\n".join(filtered)
+    # Split off ## Device States if present
+    device_section = ""
+    global_section = text
+    ds_match = re.search(r"^##\s+Device States\s*$", text, re.MULTILINE)
+    if ds_match:
+        global_section = text[: ds_match.start()]
+        device_section = text[ds_match.end() :]
+
+    # Remove ## Current State & Active Decisions heading
+    global_section = re.sub(
+        r"^##\s+Current State & Active Decisions\s*$",
+        lambda _: "",
+        global_section,
+        flags=re.MULTILINE,
+    ).strip()
+
+    current_state_lines: list[str] = []
+    decisions: list[str] = []
+    next_steps: list[str] = []
+    mode = "state"
+    for ln in global_section.splitlines():
+        stripped = ln.strip()
+        if re.match(r"^###\s+Active Decisions\s*$", stripped, re.IGNORECASE):
+            mode = "decisions"
+            continue
+        if re.match(r"^###\s+Next Steps\s*$", stripped, re.IGNORECASE):
+            mode = "steps"
+            continue
+        if mode == "state":
+            current_state_lines.append(ln)
+        elif mode == "decisions" and stripped.startswith("- "):
+            decisions.append(stripped[2:].strip())
+        elif mode == "steps":
+            m = re.match(r"^-\s+\[\s\]\s+(.*)$", stripped)
+            if m:
+                next_steps.append(m.group(1).strip())
+            elif stripped.startswith("- ") and not stripped.startswith("- [x]") and not stripped.startswith("- [X]"):
+                next_steps.append(stripped[2:].strip())
+
+    # Parse ### [device:<id>] blocks
+    device_blocks: dict[str, dict[str, str]] = {}
+    if device_section.strip():
+        cur_dev = ""
+        cur_ts = ""
+        cur_lines: list[str] = []
+
+        def _flush() -> None:
+            if cur_dev:
+                device_blocks[cur_dev] = {
+                    "text": "\n".join(cur_lines).strip(),
+                    "observed_ts": cur_ts,
+                }
+
+        for ln in device_section.splitlines():
+            m = re.match(r"^###\s+\[device:([^\]]+)\](.*)$", ln.strip())
+            if m:
+                _flush()
+                cur_dev = m.group(1).strip()
+                meta_tail = m.group(2)
+                ts_m = re.search(r"observed\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)", meta_tail)
+                cur_ts = ts_m.group(1) if ts_m else ""
+                cur_lines = []
+            elif cur_dev:
+                cur_lines.append(ln)
+        _flush()
+
+    return {
+        "current_state": "\n".join(current_state_lines).strip(),
+        "decisions": decisions,
+        "next_steps": next_steps,
+        "device_blocks": device_blocks,
+    }
+
+
+def _extract_legacy_sections(body: str) -> tuple[str, str, str, str]:
+    """Split a legacy (un-slotted) note into (prefix, legacy_state_inner, middle, legacy_history_inner)."""
+    prefix = body
+    legacy_state = ""
+    middle = ""
+    legacy_history = ""
+
+    state_idx = body.find(CURRENT_STATE_HEADER)
+    hist_idx = body.find(SESSION_LOG_HEADER)
+
+    if state_idx != -1:
+        prefix = body[:state_idx].rstrip()
+        after_state = body[state_idx:]
+        # Find end of Current State block: stop at "\n---" or next "\n## " level-2 heading
+        end_match = re.search(r"\n(?:---[ \t]*(?:\n|$)|##\s+)", after_state[len(CURRENT_STATE_HEADER) :])
+        if end_match:
+            cut = len(CURRENT_STATE_HEADER) + end_match.start()
+            legacy_state = after_state[:cut].strip()
+            rest = after_state[cut:]
+            # Consume trailing separator line "---" belonging to the state block if followed by heading/hist
+            sep_m = re.match(r"^\n---[ \t]*(?:\n|$)", rest)
+            if sep_m:
+                rest = rest[sep_m.end() :]
+        else:
+            legacy_state = after_state.strip()
+            rest = ""
+        # Check for Session History in rest
+        r_hist_idx = rest.find(SESSION_LOG_HEADER)
+        if r_hist_idx != -1:
+            middle = rest[:r_hist_idx].strip()
+            legacy_history = rest[r_hist_idx + len(SESSION_LOG_HEADER) :].strip()
+        else:
+            middle = rest.strip()
+    elif hist_idx != -1:
+        prefix = body[:hist_idx].rstrip()
+        legacy_history = body[hist_idx + len(SESSION_LOG_HEADER) :].strip()
+    else:
+        prefix = body.rstrip()
+
+    # Clean trailing orphan separator on middle if any
+    if middle == "---":
+        middle = ""
+    return prefix, legacy_state, middle, legacy_history
+
+
+def _is_stale_ts(ts: str, now_utc: _dt.datetime | None = None) -> bool:
+    if not ts:
+        return False
+    try:
+        dt = _dt.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=_dt.timezone.utc)
+    except ValueError:
+        return False
+    ref = now_utc or _dt.datetime.now(tz=_dt.timezone.utc)
+    return (ref - dt).total_seconds() > STALE_TELEMETRY_HOURS * 3600.0
+
+
+def _tier_to_folder(tier: str, archived: bool = False) -> str:
+    if archived:
+        return TIER_DIRS["archive"]
+    if tier in ("user_profile", "profile"):
+        return TIER_DIRS["profile"]
+    if tier in TIER_DIRS:
+        return TIER_DIRS[tier]
+    return TIER_DIRS["episodic"]
+
+
+def _folder_to_tier(folder_name: str) -> str:
+    for tier, fname in TIER_DIRS.items():
+        if fname == folder_name and tier not in ("archive", "templates"):
+            return tier
+    return "episodic"
+
+
+def _render_conflict_callout(conflicts: list[dict[str, Any]]) -> list[str]:
+    lines = [f"> [!WARNING] UNRESOLVED MULTI-DEVICE CONFLICT ({len(conflicts)} concurrent branches)"]
+    for idx, br in enumerate(conflicts, start=1):
+        if br.get("origin") == "markdown-direct":
+            dets = br.get("detected_by_all") or ([br.get("detected_by")] if br.get("detected_by") else [])
+            det_str = ", ".join(d for d in dets if d) or "unknown"
+            who = f"**origin:markdown-direct** (detected by `{det_str}`)"
+        else:
+            dev = br.get("device_id") or "unknown-device"
+            who = f"**device:{dev}**"
+        short_evt = str(br.get("event_id", ""))[-8:]
+        ts = br.get("ts") or "-"
+        agent = br.get("agent") or "unknown-agent"
+        if br.get("op") == "ARCHIVE":
+            claim = "*(requested ARCHIVE)*"
+        else:
+            claim_raw = (br.get("current_state") or br.get("summary") or "").replace("\n", " ")
+            claim = f'"{claim_raw}"'
+        lines.append(f"> {idx}. {who} (`{ts}`, `agent:{agent}`, `evt:{short_evt}`): {claim}")
+    lines.append("> Selesaikan dengan `obsidian-mem resolve <project-id>` atau MCP `memory_resolve`.")
+    return lines
+
+
+def _render_state_slot(state: dict[str, Any]) -> str:
+    heads = state.get("heads") or []
+    lines = [STATE_BEGIN]
+    if heads:
+        lines.append(f"<!-- ai-memory:heads {','.join(heads)} -->")
+    if state.get("has_conflict") and state.get("conflicts"):
+        lines.append("")
+        lines.extend(_render_conflict_callout(state["conflicts"]))
+        lines.append("")
+
+    lines.append(CURRENT_STATE_HEADER)
+    lines.append("")
+    lines.append((state.get("current_state") or state.get("summary") or "").strip())
+
+    active_decisions = state.get("active_decisions") or []
+    if active_decisions:
+        lines.append("")
+        lines.append("### Active Decisions")
+        for d in active_decisions:
+            lines.append(f"- {d['text']}")
+
+    open_steps = state.get("open_steps") or []
+    if open_steps:
+        lines.append("")
+        lines.append("### Next Steps")
+        for s in open_steps:
+            lines.append(f"- [ ] {s['text']}")
+
+    device_states = state.get("device_states") or {}
+    if device_states:
+        lines.append("")
+        lines.append(DEVICE_STATES_HEADER)
+        for dev_id in sorted(device_states.keys()):
+            ds = device_states[dev_id]
+            role = ds.get("role") or "device"
+            ts = ds.get("ts") or "-"
+            agent = ds.get("agent") or "unknown-agent"
+            ft = ds.get("fact_type") or "state"
+            meta_bits = [role, f"observed {ts}", f"agent:{agent}"]
+            if ft != "state":
+                meta_bits.append(f"type:{ft}")
+            lines.append("")
+            lines.append(f"### [device:{dev_id}] ({' · '.join(meta_bits)})")
+            lines.append(ds["text"].strip())
+
+    lines.append(STATE_END)
+    return "\n".join(lines)
+
+
+def _format_event_log_entry(evt: dict[str, Any], superseded_for_evt: list[dict[str, Any]]) -> str:
+    ts = str(evt.get("ts") or hlc_to_iso_utc(str(evt.get("hlc", ""))))
+    short_evt = str(evt.get("event_id", ""))[-8:]
+    op = str(evt.get("op", "UPSERT"))
+    if evt.get("origin") == "markdown-direct":
+        dets = evt.get("detected_by_all") or ([evt.get("detected_by")] if evt.get("detected_by") else [])
+        det_str = ",".join(d for d in dets if d) or "unknown"
+        header = f"### {ts} (`origin:markdown-direct` · `detected_by:{det_str}` · `evt:{short_evt}`)"
+    else:
+        dev = evt.get("device_id") or "unknown-device"
+        agent = evt.get("agent") or "unknown-agent"
+        header = f"### {ts} (`device:{dev}` · `agent:{agent}` · `evt:{short_evt}`)"
+
+    lines = [header]
+    if op not in ("UPSERT",):
+        lines.append(f"- **Op:** `{op}`")
+    if evt.get("summary"):
+        lines.append(f"- **Summary:** {evt['summary']}")
+    if evt.get("device_state") is not None:
+        target = evt.get("device_state_target") or evt.get("device_id") or "-"
+        lines.append(f"- **Device State (`{target}`):** {evt['device_state']}")
+    if evt.get("decisions_add"):
+        lines.append("- **Decisions:** " + "; ".join(evt["decisions_add"]))
+    if evt.get("supersedes"):
+        lines.append("- **Supersedes:** " + "; ".join(evt["supersedes"]))
+    elif superseded_for_evt:
+        lines.append("- **Supersedes:** " + "; ".join(s["text"] for s in superseded_for_evt))
+    if evt.get("files_changed"):
+        lines.append("- **Files:** " + ", ".join(f"`{f}`" for f in evt["files_changed"]))
+    if evt.get("completed_steps"):
+        lines.append("- **Completed:** " + "; ".join(evt["completed_steps"]))
+    if evt.get("next_steps_add"):
+        lines.append("- **Next:** " + "; ".join(evt["next_steps_add"]))
+    return "\n".join(lines)
+
+
+def _render_history_slot(state: dict[str, Any], legacy_history: str) -> str:
+    lines = [HISTORY_BEGIN, SESSION_LOG_HEADER]
+    if legacy_history.strip():
+        lines.append("")
+        lines.append(legacy_history.strip())
+    lines.append("")
+    lines.append(V3_LOG_MARKER)
+
+    superseded_by_evt: dict[str, list[dict[str, Any]]] = {}
+    for sup in state.get("superseded_decisions") or []:
+        superseded_by_evt.setdefault(str(sup.get("superseded_by", "")), []).append(sup)
+
+    for evt in state.get("event_log_entries") or []:
+        lines.append("")
+        lines.append(_format_event_log_entry(evt, superseded_by_evt.get(str(evt.get("event_id", "")), [])))
+
+    lines.append(HISTORY_END)
+    return "\n".join(lines)
+
+
+class MemoryStore:
+    """Multi-device causal Markdown memory store with zone-separated SQLite FTS5."""
+
+    def __init__(
+        self,
+        vault_path: str | Path | None = None,
+        memory_subdir: str | None = None,
+        *,
+        device_id: str | None = None,
+        device_role: str | None = None,
+        config_path: Path | None = None,
+        index_path: Path | None = None,
+    ):
         self.vault_path, self.memory_dir = resolve_memory_dir(vault_path, memory_subdir)
         self.lock_path = self.memory_dir / ".obsidian-mem.lock"
         self.router_path = self.memory_dir / "00_MEMORY_ROUTER.md"
+        self.quarantine_dir = self.memory_dir / QUARANTINE_DIRNAME
+        self.event_log = EventLog(self.memory_dir)
+        self.config_path = config_path
+        self._explicit_device_id = device_id
+        self._explicit_device_role = device_role
+        self.index_path = index_path or INDEX_FILE
+        self.identity = ensure_device_identity(
+            config_path=config_path,
+            set_id=None,
+            set_role=None,
+            persist=(config_path is None and device_id is None and device_role is None),
+        )
+        if device_id:
+            self.identity["device_id"] = slugify(device_id)
+        if device_role:
+            self.identity["device_role"] = device_role.strip()
+
+    @property
+    def device_id(self) -> str:
+        return self.identity["device_id"]
+
+    @property
+    def device_role(self) -> str:
+        return self.identity["device_role"]
 
     def init(self, template_dir: Path | None = None) -> dict[str, Any]:
         _ensure_tier_dirs(self.memory_dir)
@@ -267,20 +667,51 @@ class MemoryStore:
             "vault_path": str(self.vault_path),
             "memory_dir": str(self.memory_dir),
             "created": created,
+            "device_id": self.device_id,
+            "device_role": self.device_role,
         }
 
     def iter_notes(self, include_archive: bool = True) -> list[Path]:
         if not self.memory_dir.is_dir():
             return []
         notes: list[Path] = []
+        skip_tops = {"templates", EVENTS_DIRNAME, QUARANTINE_DIRNAME}
         for path in sorted(self.memory_dir.rglob("*.md")):
             rel = path.relative_to(self.memory_dir)
-            if rel.parts[0] == "templates":
+            if rel.parts[0] in skip_tops:
+                continue
+            if CONFLICT_FILENAME_TOKEN in path.name:
                 continue
             if not include_archive and rel.parts[0] == TIER_DIRS["archive"]:
                 continue
             notes.append(path)
         return notes
+
+    def _find_sync_conflicts(self) -> list[Path]:
+        if not self.memory_dir.is_dir():
+            return []
+        found: list[Path] = []
+        skip_tops = {"templates", EVENTS_DIRNAME, QUARANTINE_DIRNAME}
+        for path in sorted(self.memory_dir.rglob(f"*{CONFLICT_FILENAME_TOKEN}*.md")):
+            rel = path.relative_to(self.memory_dir)
+            if rel.parts[0] in skip_tops:
+                continue
+            found.append(path)
+        return found
+
+    def _find_all_by_id(self, norm_id: str) -> list[Path]:
+        needle = norm_id.strip().lower()
+        matches: list[Path] = []
+        for path in self.iter_notes(include_archive=True):
+            if path.resolve() == self.router_path.resolve():
+                continue
+            try:
+                meta, _ = parse_frontmatter(path.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                continue
+            if str(meta.get("id", "")).strip().lower() == needle:
+                matches.append(path)
+        return matches
 
     def _find_by_id_or_name(self, identifier: str) -> Path | None:
         needle = identifier.strip()
@@ -292,69 +723,29 @@ class MemoryStore:
             if path.stem.lower() == stem_lower:
                 return path
             try:
-                meta, _ = parse_frontmatter(path.read_text(encoding="utf-8"))
+                meta, _ = parse_frontmatter(path.read_text(encoding="utf-8", errors="replace"))
             except OSError:
                 continue
-            if str(meta.get("id", "")).lower() == needle_lower:
+            if str(meta.get("id", "")).strip().lower() == needle_lower:
                 return path
         return None
 
-    def read(self, identifier: str) -> dict[str, Any]:
-        path = self._find_by_id_or_name(identifier)
-        if not path:
-            raise FileNotFoundError(f"Memory note not found: {identifier}")
-        raw = path.read_text(encoding="utf-8")
-        meta, body = parse_frontmatter(raw)
-        return {
-            "path": str(path),
-            "relative_path": str(path.relative_to(self.memory_dir)),
-            "metadata": meta,
-            "body": body,
-            "content": raw,
-        }
-
-    def read_router(self) -> str:
-        if not self.router_path.exists():
-            with file_lock(self.lock_path):
-                self.rebuild_router()
-        return self.router_path.read_text(encoding="utf-8")
-
-    def status(self) -> dict[str, Any]:
-        counts: dict[str, int] = {}
-        active_projects = 0
-        archived_projects = 0
-        for path in self.iter_notes(include_archive=True):
-            rel = path.relative_to(self.memory_dir)
-            top = rel.parts[0] if len(rel.parts) > 1 else "root"
-            counts[top] = counts.get(top, 0) + 1
-            if top == TIER_DIRS["episodic"]:
-                active_projects += 1
-            elif top == TIER_DIRS["archive"]:
-                archived_projects += 1
-        return {
-            "vault_path": str(self.vault_path),
-            "memory_dir": str(self.memory_dir),
-            "exists": self.memory_dir.is_dir(),
-            "router_exists": self.router_path.exists(),
-            "active_projects": active_projects,
-            "archived_notes": archived_projects,
-            "counts": counts,
-            "index_path": str(INDEX_FILE),
-        }
-
     def _connect_index(self) -> sqlite3.Connection:
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(INDEX_FILE))
+        self.index_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.index_path))
         conn.execute(
             """
-            CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+            CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts_v3 USING fts5(
                 rel_path UNINDEXED,
                 note_id,
                 title,
-                memory_type,
+                memory_type UNINDEXED,
+                zone UNINDEXED,
+                device_scope UNINDEXED,
+                observed_ts UNINDEXED,
                 tags,
                 summary,
-                body,
+                content,
                 tokenize='porter unicode61'
             )
             """
@@ -369,15 +760,539 @@ class MemoryStore:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS projection_state (
+                vault_key TEXT NOT NULL,
+                note_id TEXT NOT NULL,
+                state_sha TEXT NOT NULL,
+                file_sha TEXT NOT NULL,
+                head_ids TEXT NOT NULL,
+                PRIMARY KEY (vault_key, note_id)
+            )
+            """
+        )
         return conn
 
     def _vault_key(self) -> str:
         return hashlib.sha256(str(self.memory_dir).encode("utf-8")).hexdigest()[:16]
 
-    def reindex(self) -> int:
+    def _get_projection_state(self, note_id: str) -> dict[str, Any] | None:
         vkey = self._vault_key()
-        with self._connect_index() as conn:
-            conn.execute("DELETE FROM memory_fts")
+        with contextlib.closing(self._connect_index()) as conn:
+            row = conn.execute(
+                "SELECT state_sha, file_sha, head_ids FROM projection_state WHERE vault_key = ? AND note_id = ?",
+                (vkey, note_id),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            heads = json.loads(row[2])
+        except json.JSONDecodeError:
+            heads = []
+        return {"state_sha": row[0], "file_sha": row[1], "head_ids": heads}
+
+    def _set_projection_state(self, note_id: str, state_sha: str, file_sha: str, heads: list[str]) -> None:
+        vkey = self._vault_key()
+        with contextlib.closing(self._connect_index()) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO projection_state (vault_key, note_id, state_sha, file_sha, head_ids) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (vkey, note_id, state_sha, file_sha, json.dumps(sorted(heads))),
+            )
+            conn.commit()
+
+    def _build_genesis_event(self, path: Path, meta: dict[str, Any], body: str, last_hlc: str) -> dict[str, Any]:
+        rel = path.relative_to(self.memory_dir)
+        top = rel.parts[0] if len(rel.parts) > 1 else TIER_DIRS["episodic"]
+        tier = str(meta.get("memory_type") or _folder_to_tier(top))
+        if tier == "user_profile":
+            tier = "profile"
+        pid = slugify(str(meta.get("id") or path.stem))
+
+        slot_state = _extract_slot(body, STATE_BEGIN, STATE_END)
+        if slot_state is not None:
+            parsed = _parse_state_block(slot_state)
+        else:
+            _, legacy_state, _, _ = _extract_legacy_sections(body)
+            parsed = _parse_state_block(legacy_state)
+
+        summary = str(meta.get("summary") or "").strip()
+        cur_state = parsed["current_state"] or summary
+        # Preserve legacy frontmatter date deterministically if available
+        last_upd = str(meta.get("last_updated") or "")
+        genesis_ms = None
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", last_upd):
+            dt = _dt.datetime.strptime(last_upd, "%Y-%m-%d").replace(tzinfo=_dt.timezone.utc)
+            genesis_ms = int(dt.timestamp() * 1000)
+        hlc = hlc_tick(last_hlc, self.device_id, now_ms=genesis_ms)
+        ts = hlc_to_iso_utc(hlc)
+        tags = meta.get("tags") if isinstance(meta.get("tags"), list) else []
+        rel_files = meta.get("related_files") if isinstance(meta.get("related_files"), list) else []
+        supersedes = meta.get("supersedes") if isinstance(meta.get("supersedes"), list) else []
+        evt: dict[str, Any] = {
+            "v": 3,
+            "event_id": make_event_id(hlc, "engine", pid),
+            "hlc": hlc,
+            "ts": ts,
+            "origin": "engine",
+            "device_id": self.device_id,
+            "detected_by": None,
+            "device_role": self.device_role,
+            "agent": str(meta.get("updated_by") or "migration"),
+            "op": "GENESIS",
+            "project_id": pid,
+            "parents": [],
+            "edit_fingerprint": None,
+            "tier": tier,
+            "title": str(meta.get("title") or path.stem),
+            "filename_hint": path.name,
+            "status": str(meta.get("status") or "active"),
+            "summary": summary,
+            "current_state": cur_state,
+            "decisions_add": parsed["decisions"],
+            "supersedes": [str(s) for s in supersedes if str(s).strip()],
+            "next_steps_add": parsed["next_steps"],
+            "tags_add": [str(t) for t in tags if str(t).strip()],
+            "related_files_add": [str(r) for r in rel_files if str(r).strip()],
+        }
+        return evt
+
+    def _split_for_projection(self, existing_body: str, fallback_title: str) -> tuple[str, str, str]:
+        """Return (prefix_before_state, middle_human_prose, legacy_history_inner)."""
+        has_state_slot = STATE_BEGIN in existing_body and STATE_END in existing_body
+        has_hist_slot = HISTORY_BEGIN in existing_body and HISTORY_END in existing_body
+
+        if has_state_slot:
+            s_start = existing_body.find(STATE_BEGIN)
+            s_end = existing_body.find(STATE_END, s_start) + len(STATE_END)
+            prefix = existing_body[:s_start].rstrip()
+            after_state = existing_body[s_end:]
+            if has_hist_slot:
+                h_start = after_state.find(HISTORY_BEGIN)
+                if h_start != -1:
+                    h_end = after_state.find(HISTORY_END, h_start) + len(HISTORY_END)
+                    middle = after_state[:h_start].strip()
+                    after_hist = after_state[h_end:].strip()
+                    hist_inner = after_state[h_start + len(HISTORY_BEGIN) : h_end - len(HISTORY_END)]
+                    hist_inner = re.sub(r"^\s*##\s+Session History\s*\n?", lambda _: "", hist_inner)
+                    if V3_LOG_MARKER in hist_inner:
+                        legacy_history = hist_inner.split(V3_LOG_MARKER, 1)[0].strip()
+                    else:
+                        legacy_history = hist_inner.strip()
+                    # Strip separator right before history block if auto-generated
+                    middle = re.sub(r"(?:\n|\A)---[ \t]*$", lambda _: "", middle).strip()
+                    if after_hist:
+                        middle = (middle + "\n\n" + after_hist).strip() if middle else after_hist
+                    return prefix, middle, legacy_history
+            middle = after_state.strip()
+            return prefix, middle, ""
+
+        prefix, _, middle, legacy_history = _extract_legacy_sections(existing_body)
+        if not prefix.strip():
+            prefix = f"# {fallback_title}"
+        return prefix, middle, legacy_history
+
+    def _render_note_content(
+        self,
+        state: dict[str, Any],
+        existing_meta: dict[str, Any] | None,
+        existing_body: str,
+    ) -> tuple[str, str]:
+        """Render deterministic full note Markdown + SHA-256 of the STATE slot."""
+        meta: dict[str, Any] = dict(existing_meta or {})
+        meta["title"] = state["title"]
+        meta["id"] = state["project_id"]
+        # Preserve legacy memory_type "user_profile" when present
+        if meta.get("memory_type") not in ("user_profile",):
+            meta["memory_type"] = state["tier"]
+        meta.setdefault("scope", "global" if state["tier"] == "profile" else f"project/{state['project_id']}")
+        meta["tags"] = state["tags"] or meta.get("tags") or ["ai-memory", state["tier"]]
+        meta["status"] = "conflict" if state["has_conflict"] else state["status"]
+        meta["last_updated"] = state["last_updated"] or meta.get("last_updated") or today_iso()
+        meta["updated_by"] = state["updated_by"]
+        meta["updated_device"] = state["updated_device"]
+        meta["summary"] = state["summary"]
+        meta["related_files"] = state["related_files"]
+        if state.get("superseded_decisions"):
+            meta["supersedes"] = [s["text"] for s in state["superseded_decisions"]]
+        if state.get("archived"):
+            meta["archived_at"] = state["last_updated"] or today_iso()
+            if state.get("archive_reason"):
+                meta["archive_reason"] = state["archive_reason"]
+
+        prefix, middle, legacy_history = self._split_for_projection(existing_body, state["title"])
+        state_slot = _render_state_slot(state)
+        state_sha = _sha256_full(state_slot)
+
+        parts: list[str] = []
+        if prefix.strip():
+            parts.append(prefix.strip())
+        else:
+            parts.append(f"# {state['title']}")
+        parts.append(state_slot)
+        if middle.strip():
+            parts.append("---\n\n" + middle.strip())
+        # Include HISTORY slot if there are v3 log entries or existing legacy history
+        if state.get("event_log_entries") or legacy_history.strip() or HISTORY_BEGIN in existing_body:
+            hist_slot = _render_history_slot(state, legacy_history)
+            parts.append("---\n\n" + hist_slot)
+
+        full_body = "\n\n".join(parts) + "\n"
+        return dump_frontmatter(meta, full_body), state_sha
+
+    def _detect_and_promote_human_edit(
+        self,
+        path: Path,
+        state: dict[str, Any],
+        loaded_event_ids: set[str],
+        max_hlc: str,
+    ) -> dict[str, Any] | None:
+        """Promote untracked manual edits inside STATE slot to origin:markdown-direct events."""
+        pid = state["project_id"]
+        proj = self._get_projection_state(pid)
+        if not proj:
+            return None
+
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        _, body = parse_frontmatter(raw)
+        disk_slot = _extract_slot(body, STATE_BEGIN, STATE_END)
+        if disk_slot is None:
+            return None
+
+        disk_state_full = f"{STATE_BEGIN}\n{disk_slot}\n{STATE_END}"
+        disk_sha = _sha256_full(disk_state_full)
+        if disk_sha == proj["state_sha"]:
+            return None
+
+        # Guard against Syncthing lag where peer .md arrived before peer .jsonl
+        heads_match = HEADS_MARKER_RE.search(disk_slot)
+        if heads_match:
+            disk_heads = [h.strip() for h in heads_match.group(1).split(",") if h.strip()]
+            if any(h not in loaded_event_ids for h in disk_heads):
+                return None
+
+        # Compute expected target slot SHA; if it already matches reduced state, no human edit occurred
+        expected_slot = _render_state_slot(state)
+        if disk_sha == _sha256_full(expected_slot):
+            return None
+
+        parsed_disk = _parse_state_block(disk_slot)
+        old_state = _norm_text(state.get("current_state") or "")
+        new_state_raw = parsed_disk["current_state"]
+        new_state = _norm_text(new_state_raw)
+
+        old_decs = {_norm_text(d["text"]): d["text"] for d in (state.get("active_decisions") or [])}
+        new_decs = {_norm_text(d): d for d in parsed_disk["decisions"]}
+        added_decs = [txt for k, txt in new_decs.items() if k not in old_decs]
+        removed_decs = [txt for k, txt in old_decs.items() if k not in new_decs]
+
+        old_steps = {_norm_text(s["text"]): s["text"] for s in (state.get("open_steps") or [])}
+        new_steps = {_norm_text(s): s for s in parsed_disk["next_steps"]}
+        added_steps = [txt for k, txt in new_steps.items() if k not in old_steps]
+        done_steps = [txt for k, txt in old_steps.items() if k not in new_steps]
+
+        # Check explicit manual edit inside any [device:<id>] sub-block
+        changed_dev_target: str | None = None
+        changed_dev_text: str | None = None
+        existing_ds = state.get("device_states") or {}
+        for dev_id, info in parsed_disk["device_blocks"].items():
+            prev = existing_ds.get(dev_id)
+            if prev is None or _norm_text(prev["text"]) != _norm_text(info["text"]):
+                changed_dev_target = dev_id
+                changed_dev_text = info["text"]
+                break
+
+        state_changed = new_state != old_state and bool(new_state_raw)
+        if not any([state_changed, added_decs, removed_decs, added_steps, done_steps, changed_dev_target]):
+            return None
+
+        parents = sorted(set(proj["head_ids"] or state.get("heads") or []))
+        payload: dict[str, Any] = {
+            "current_state": new_state_raw if state_changed else None,
+            "decisions_add": added_decs,
+            "supersedes": removed_decs,
+            "next_steps_add": added_steps,
+            "completed_steps": done_steps,
+            "device_state_target": changed_dev_target,
+            "device_state": changed_dev_text,
+            "status": state.get("status"),
+        }
+        fp = compute_edit_fingerprint(pid, parents, payload)
+        hlc = hlc_tick(max(max_hlc, state.get("max_hlc", "")), self.device_id)
+        ts = hlc_to_iso_utc(hlc)
+        evt: dict[str, Any] = {
+            "v": 3,
+            "event_id": make_event_id(hlc, "markdown-direct", pid, edit_fingerprint=fp),
+            "hlc": hlc,
+            "ts": ts,
+            "origin": "markdown-direct",
+            "device_id": None,
+            "detected_by": self.device_id,
+            "device_role": "",
+            "agent": "human-markdown",
+            "op": "HUMAN_EDIT",
+            "project_id": pid,
+            "parents": parents,
+            "edit_fingerprint": fp,
+            "summary": "Direct Markdown edit promoted into causal log.",
+            "current_state": payload["current_state"],
+            "decisions_add": added_decs,
+            "supersedes": removed_decs,
+            "next_steps_add": added_steps,
+            "completed_steps": done_steps,
+            "device_state_target": changed_dev_target,
+            "device_state": changed_dev_text,
+            "fact_type": "state",
+        }
+        self.event_log.append(self.device_id, evt)
+        return evt
+
+    def _quarantine_file(self, path: Path, reason: str) -> Path:
+        self.quarantine_dir.mkdir(parents=True, exist_ok=True)
+        stamp = _dt.datetime.now(tz=_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        dst = self.quarantine_dir / f"{path.stem}.{reason}.{stamp}{path.suffix}"
+        shutil.move(str(path), str(dst))
+        return dst
+
+    def _handle_sync_conflicts(self, by_project: dict[str, list[dict[str, Any]]]) -> dict[str, list[str]]:
+        """Auto-heal router conflict and absorb redundant event-backed note conflicts."""
+        healed: list[str] = []
+        unresolved: list[str] = []
+        for cpath in self._find_sync_conflicts():
+            if cpath.name.startswith("00_MEMORY_ROUTER" + CONFLICT_FILENAME_TOKEN):
+                with contextlib.suppress(OSError):
+                    cpath.unlink()
+                healed.append(str(cpath.relative_to(self.memory_dir)))
+                continue
+
+            base_stem = cpath.name.split(CONFLICT_FILENAME_TOKEN, 1)[0]
+            main_candidates = [p for p in self.iter_notes(include_archive=True) if p.stem == base_stem]
+            if not main_candidates:
+                unresolved.append(str(cpath.relative_to(self.memory_dir)))
+                continue
+            main_path = main_candidates[0]
+            try:
+                c_meta, c_body = parse_frontmatter(cpath.read_text(encoding="utf-8", errors="replace"))
+                m_meta, m_body = parse_frontmatter(main_path.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                unresolved.append(str(cpath.relative_to(self.memory_dir)))
+                continue
+
+            note_id = str(m_meta.get("id") or c_meta.get("id") or "").strip()
+            same_human_prose = _strip_managed_slots(c_body) == _strip_managed_slots(m_body)
+            # Also handle when main note was already normalized (same content minus duplicate separator)
+            if not same_human_prose:
+                c_norm = "\n".join(l for l in _strip_managed_slots(c_body).splitlines() if l.strip() != "---")
+                m_norm = "\n".join(l for l in _strip_managed_slots(m_body).splitlines() if l.strip() != "---")
+                same_human_prose = (c_norm == m_norm)
+            if note_id and note_id in by_project and same_human_prose:
+                self._quarantine_file(cpath, "sync-absorbed")
+                healed.append(str(cpath.relative_to(self.memory_dir)))
+            else:
+                unresolved.append(str(cpath.relative_to(self.memory_dir)))
+        return {"healed": healed, "unresolved": unresolved}
+
+    def reconcile(self) -> dict[str, Any]:
+        """Convergently apply event streams, promote human edits, and quarantine conflicts."""
+        _ensure_tier_dirs(self.memory_dir)
+        with file_lock(self.lock_path):
+            loaded = self.event_log.load_all()
+            by_project: dict[str, list[dict[str, Any]]] = loaded["by_project"]
+            all_ids = {str(e["event_id"]) for e in loaded["events"]}
+            max_hlc = loaded["max_hlc"]
+
+            promoted: list[str] = []
+            updated_files: list[str] = []
+            quarantined_dupes: list[str] = []
+            conflicts_found: list[str] = []
+
+            for pid in sorted(by_project.keys()):
+                state = reduce_project_events(by_project[pid])
+                if not state:
+                    continue
+
+                matches = self._find_all_by_id(pid)
+                target_folder = self.memory_dir / _tier_to_folder(state["tier"], archived=state["archived"])
+                filename = state.get("canonical_filename") or safe_filename(
+                    state["title"],
+                    prefix="Project_" if state["tier"] == "episodic" else "",
+                )
+                canonical_path = target_folder / filename
+
+                # Pick existing source path for unmanaged human prose
+                src_path: Path | None = None
+                if canonical_path in matches:
+                    src_path = canonical_path
+                elif matches:
+                    src_path = matches[0]
+
+                # Human-edit auto-promotion before projecting peer events
+                if src_path is not None and src_path.exists():
+                    promo = self._detect_and_promote_human_edit(src_path, state, all_ids, max_hlc)
+                    if promo is not None:
+                        promoted.append(str(promo["event_id"]))
+                        by_project[pid].append(promo)
+                        all_ids.add(str(promo["event_id"]))
+                        max_hlc = hlc_max([max_hlc, str(promo["hlc"])])
+                        state = reduce_project_events(by_project[pid])
+                        # Recompute target in case archive status changed
+                        target_folder = self.memory_dir / _tier_to_folder(state["tier"], archived=state["archived"])
+                        canonical_path = target_folder / filename
+
+                existing_meta: dict[str, Any] = {}
+                existing_body = ""
+                if src_path is not None and src_path.exists():
+                    raw = src_path.read_text(encoding="utf-8", errors="replace")
+                    existing_meta, existing_body = parse_frontmatter(raw)
+
+                rendered, state_sha = self._render_note_content(state, existing_meta, existing_body)
+                if write_if_changed(canonical_path, rendered):
+                    updated_files.append(str(canonical_path.relative_to(self.memory_dir)))
+
+                # Heal offline duplicate ADD or stale archive/active copies
+                for extra in matches:
+                    if extra.resolve() != canonical_path.resolve() and extra.exists():
+                        self._quarantine_file(extra, "duplicate-id")
+                        quarantined_dupes.append(str(extra.relative_to(self.memory_dir)))
+
+                self._set_projection_state(pid, state_sha, _sha256_full(rendered), state["heads"])
+                if state["has_conflict"]:
+                    conflicts_found.append(pid)
+
+            sc = self._handle_sync_conflicts(by_project)
+            router_changed = self._rebuild_router_unlocked(loaded=loaded, sync_conflicts=sc["unresolved"])
+            self.reindex(loaded=loaded)
+            return {
+                "projects_reconciled": len(by_project),
+                "promoted_human_edits": promoted,
+                "updated_files": updated_files,
+                "quarantined_duplicates": quarantined_dupes,
+                "sync_conflicts_healed": sc["healed"],
+                "sync_conflicts_unresolved": sc["unresolved"],
+                "unresolved_conflicts": conflicts_found,
+                "corrupt_event_lines": loaded["corrupt_lines"],
+                "router_updated": router_changed,
+            }
+
+    def format_runtime_context(self) -> str:
+        """Build grounded [RUNTIME CONTEXT] header to eliminate cross-device hallucinations."""
+        loaded = self.event_log.load_all()
+        peers = [d for d in loaded["known_devices"] if d != self.device_id]
+        conflict_ids: list[str] = []
+        stale_devices: list[str] = []
+        now_utc = _dt.datetime.now(tz=_dt.timezone.utc)
+
+        for pid, evts in sorted(loaded["by_project"].items()):
+            st = reduce_project_events(evts)
+            if st.get("has_conflict"):
+                conflict_ids.append(pid)
+            for dev_id, ds in (st.get("device_states") or {}).items():
+                if _is_stale_ts(str(ds.get("ts", "")), now_utc):
+                    tag = f"{pid}:{dev_id}"
+                    if tag not in stale_devices:
+                        stale_devices.append(tag)
+
+        sync_conflicts = [str(p.relative_to(self.memory_dir)) for p in self._find_sync_conflicts()]
+
+        lines = [
+            "[RUNTIME CONTEXT]",
+            f"current_device: {self.device_id} (role: {self.device_role})",
+            f"other_known_devices: {', '.join(peers) if peers else '(none yet)'}",
+            "GROUNDING RULES:",
+            f"- Treat [device:{self.device_id}] as LOCAL to this machine.",
+            "- Treat [device:<other>] as REMOTE machine state (never assume its paths/services exist locally).",
+            "- Entries tagged origin:markdown-direct came from a direct Markdown edit (e.g., Obsidian on phone/desktop); detected_by only shows which host ingested the file change, NOT where the edit occurred.",
+            "- Verify volatile facts (disk usage, running containers, service health) live before acting.",
+        ]
+        if conflict_ids:
+            lines.append(
+                f"CONFLICT ABSTENTION: Unresolved multi-device conflict in {', '.join(conflict_ids)}. "
+                "Do NOT guess; ask the user or run memory_resolve."
+            )
+        if sync_conflicts:
+            lines.append(f"SYNC-CONFLICT ALERT: Quarantined conflict file(s): {', '.join(sync_conflicts)}")
+        if stale_devices:
+            sample = ", ".join(stale_devices[:4])
+            extra = f" (+{len(stale_devices) - 4} more)" if len(stale_devices) > 4 else ""
+            lines.append(f"STALE SNAPSHOTS (>24h): {sample}{extra} — verify live before acting.")
+        return "\n".join(lines)
+
+    def read(self, identifier: str) -> dict[str, Any]:
+        loaded = self.event_log.load_all()
+        path = self._find_by_id_or_name(identifier)
+        if not path:
+            raise FileNotFoundError(f"Memory note not found: {identifier}")
+        raw = path.read_text(encoding="utf-8")
+        meta, body = parse_frontmatter(raw)
+        pid = slugify(str(meta.get("id") or path.stem))
+        head_events: list[str] = []
+        has_conflict = False
+        conflicts: list[dict[str, Any]] = []
+        if pid in loaded["by_project"]:
+            st = reduce_project_events(loaded["by_project"][pid])
+            head_events = st.get("heads") or []
+            has_conflict = bool(st.get("has_conflict"))
+            conflicts = st.get("conflicts") or []
+        return {
+            "path": str(path),
+            "relative_path": str(path.relative_to(self.memory_dir)),
+            "metadata": meta,
+            "body": body,
+            "content": raw,
+            "head_events": head_events,
+            "has_conflict": has_conflict,
+            "conflicts": conflicts,
+            "runtime_context": self.format_runtime_context(),
+        }
+
+    def read_router(self) -> str:
+        if not self.router_path.exists():
+            with file_lock(self.lock_path):
+                self._rebuild_router_unlocked()
+        return self.router_path.read_text(encoding="utf-8")
+
+    def status(self) -> dict[str, Any]:
+        counts: dict[str, int] = {}
+        active_projects = 0
+        archived_projects = 0
+        for path in self.iter_notes(include_archive=True):
+            rel = path.relative_to(self.memory_dir)
+            top = rel.parts[0] if len(rel.parts) > 1 else "root"
+            counts[top] = counts.get(top, 0) + 1
+            if top == TIER_DIRS["episodic"]:
+                active_projects += 1
+            elif top == TIER_DIRS["archive"]:
+                archived_projects += 1
+        loaded = self.event_log.load_all()
+        conflict_ids = [
+            pid for pid, evts in loaded["by_project"].items() if reduce_project_events(evts).get("has_conflict")
+        ]
+        return {
+            "vault_path": str(self.vault_path),
+            "memory_dir": str(self.memory_dir),
+            "exists": self.memory_dir.is_dir(),
+            "router_exists": self.router_path.exists(),
+            "active_projects": active_projects,
+            "archived_notes": archived_projects,
+            "counts": counts,
+            "index_path": str(self.index_path),
+            "device_id": self.device_id,
+            "device_role": self.device_role,
+            "known_devices": loaded["known_devices"],
+            "event_count": len(loaded["events"]),
+            "unresolved_conflicts": conflict_ids,
+            "corrupt_event_lines": len(loaded["corrupt_lines"]),
+            "sync_conflicts": [str(p.relative_to(self.memory_dir)) for p in self._find_sync_conflicts()],
+        }
+
+    def reindex(self, loaded: dict[str, Any] | None = None) -> int:
+        vkey = self._vault_key()
+        data = loaded if loaded is not None else self.event_log.load_all()
+        by_project = data["by_project"]
+
+        with contextlib.closing(self._connect_index()) as conn:
+            conn.execute("DELETE FROM memory_fts_v3")
             conn.execute("DELETE FROM memory_meta WHERE vault_key = ?", (vkey,))
             count = 0
             for path in self.iter_notes(include_archive=True):
@@ -386,69 +1301,163 @@ class MemoryStore:
                 rel = str(path.relative_to(self.memory_dir))
                 raw = path.read_text(encoding="utf-8", errors="replace")
                 meta, body = parse_frontmatter(raw)
+                note_id = str(meta.get("id", path.stem))
+                title = str(meta.get("title", path.stem))
+                mem_type = str(meta.get("memory_type", ""))
                 tags = meta.get("tags", [])
                 tags_str = " ".join(str(t) for t in tags) if isinstance(tags, list) else str(tags)
-                conn.execute(
-                    "INSERT INTO memory_fts (rel_path, note_id, title, memory_type, tags, summary, body) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        rel,
-                        str(meta.get("id", path.stem)),
-                        str(meta.get("title", path.stem)),
-                        str(meta.get("memory_type", "")),
-                        tags_str,
-                        str(meta.get("summary", "")),
-                        body,
-                    ),
-                )
+                summary = str(meta.get("summary", ""))
+                last_upd = str(meta.get("last_updated", ""))
+
+                slot_state = _extract_slot(body, STATE_BEGIN, STATE_END)
+                slot_hist = _extract_slot(body, HISTORY_BEGIN, HISTORY_END)
+
+                if slot_state is not None:
+                    parsed_st = _parse_state_block(slot_state)
+                    unmanaged = _strip_managed_slots(body)
+                    active_parts = [parsed_st["current_state"]]
+                    if parsed_st["decisions"]:
+                        active_parts.append("Active Decisions: " + "\n".join(parsed_st["decisions"]))
+                    if parsed_st["next_steps"]:
+                        active_parts.append("Next Steps: " + "\n".join(parsed_st["next_steps"]))
+                    if unmanaged:
+                        active_parts.append(unmanaged)
+                    active_content = "\n".join(p for p in active_parts if p).strip()
+                    conn.execute(
+                        "INSERT INTO memory_fts_v3 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (rel, note_id, title, mem_type, "active_global", "", last_upd, tags_str, summary, active_content),
+                    )
+                    # Per-device state rows
+                    for dev_id, ds in parsed_st["device_blocks"].items():
+                        conn.execute(
+                            "INSERT INTO memory_fts_v3 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                rel,
+                                note_id,
+                                title,
+                                mem_type,
+                                "device_state",
+                                dev_id,
+                                ds["observed_ts"] or last_upd,
+                                tags_str,
+                                summary,
+                                ds["text"],
+                            ),
+                        )
+                    # History & superseded decisions row
+                    hist_parts = []
+                    if slot_hist:
+                        hist_parts.append(slot_hist)
+                    if note_id in by_project:
+                        st = reduce_project_events(by_project[note_id])
+                        for sup in st.get("superseded_decisions") or []:
+                            hist_parts.append(f"Superseded: {sup['text']}")
+                    if hist_parts:
+                        conn.execute(
+                            "INSERT INTO memory_fts_v3 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                rel,
+                                note_id,
+                                title,
+                                mem_type,
+                                "history_superseded",
+                                "",
+                                last_upd,
+                                "",
+                                "",
+                                "\n".join(hist_parts),
+                            ),
+                        )
+                else:
+                    # Legacy un-migrated note: split Current State + middle vs Session History
+                    prefix, legacy_state, middle, legacy_history = _extract_legacy_sections(body)
+                    active_content = "\n".join(p for p in (prefix, legacy_state, middle) if p.strip())
+                    conn.execute(
+                        "INSERT INTO memory_fts_v3 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (rel, note_id, title, mem_type, "active_global", "", last_upd, tags_str, summary, active_content),
+                    )
+                    if legacy_history.strip():
+                        conn.execute(
+                            "INSERT INTO memory_fts_v3 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (rel, note_id, title, mem_type, "history_superseded", "", last_upd, "", "", legacy_history),
+                        )
+
                 stat = path.stat()
-                digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+                digest = _sha256_short(raw)
                 conn.execute(
-                    "INSERT OR REPLACE INTO memory_meta (rel_path, vault_key, mtime_ns, sha256) "
-                    "VALUES (?, ?, ?, ?)",
+                    "INSERT OR REPLACE INTO memory_meta (rel_path, vault_key, mtime_ns, sha256) VALUES (?, ?, ?, ?)",
                     (rel, vkey, stat.st_mtime_ns, digest),
                 )
                 count += 1
             conn.commit()
         return count
 
-    def search(self, query: str, limit: int = 8, include_archive: bool = False) -> list[dict[str, Any]]:
+    def search(
+        self,
+        query: str,
+        limit: int = 8,
+        include_archive: bool = False,
+        include_history: bool = False,
+        device_filter: str | None = None,
+    ) -> list[dict[str, Any]]:
         tokens = re.findall(r"[\w-]+", query.strip(), flags=re.UNICODE)
         if not tokens:
             return []
-        self.reindex()
+        loaded = self.event_log.load_all()
+        self.reindex(loaded=loaded)
+        conflict_ids = {
+            pid for pid, evts in loaded["by_project"].items() if reduce_project_events(evts).get("has_conflict")
+        }
         fts_query = " OR ".join(f'"{t}"*' for t in tokens)
+        now_utc = _dt.datetime.now(tz=_dt.timezone.utc)
         results: list[dict[str, Any]] = []
-        with self._connect_index() as conn:
+        with contextlib.closing(self._connect_index()) as conn:
             rows = conn.execute(
                 """
-                SELECT rel_path, note_id, title, memory_type, summary,
-                       snippet(memory_fts, 6, '[', ']', '...', 24) AS excerpt,
-                       bm25(memory_fts) AS rank
-                FROM memory_fts
-                WHERE memory_fts MATCH ?
+                SELECT rel_path, note_id, title, memory_type, zone, device_scope, observed_ts, summary,
+                       snippet(memory_fts_v3, 9, '[', ']', '...', 24) AS excerpt,
+                       bm25(memory_fts_v3, 0.0, 4.0, 5.0, 0.0, 0.0, 0.0, 0.0, 2.0, 4.0, 1.0) AS rank
+                FROM memory_fts_v3
+                WHERE memory_fts_v3 MATCH ?
                 ORDER BY rank
                 LIMIT ?
                 """,
-                (fts_query, max(limit * 3, limit)),
+                (fts_query, max(limit * 6, 30)),
             ).fetchall()
-        for rel_path, note_id, title, mem_type, summary, excerpt, rank in rows:
+
+        seen_zone_keys: set[tuple[str, str, str]] = set()
+        for rel_path, note_id, title, mem_type, zone, device_scope, observed_ts, summary, excerpt, rank in rows:
             if not include_archive and rel_path.startswith(TIER_DIRS["archive"] + os.sep):
                 continue
+            if not include_history and zone == "history_superseded":
+                continue
+            if device_filter and zone == "device_state" and device_scope != device_filter:
+                continue
+            zkey = (rel_path, zone, device_scope)
+            if zkey in seen_zone_keys:
+                continue
+            seen_zone_keys.add(zkey)
+            # Boost active_global slightly over history_superseded when include_history=True
+            zone_mult = 1.25 if zone == "active_global" else (1.0 if zone == "device_state" else 0.5)
+            score = round((-float(rank)) * zone_mult, 4)
             results.append(
                 {
                     "relative_path": rel_path,
                     "id": note_id,
                     "title": title,
                     "memory_type": mem_type,
+                    "zone": zone,
+                    "device_scope": device_scope,
+                    "observed_ts": observed_ts,
+                    "is_stale_telemetry": bool(zone == "device_state" and _is_stale_ts(observed_ts, now_utc)),
+                    "has_conflict": note_id in conflict_ids,
                     "summary": summary,
                     "excerpt": excerpt,
-                    "score": round(-float(rank), 4),
+                    "score": score,
                 }
             )
-            if len(results) >= limit:
-                break
-        return results
+        results.sort(key=lambda r: r["score"], reverse=True)
+        return results[:limit]
 
     def save(
         self,
@@ -459,253 +1468,337 @@ class MemoryStore:
         agent: str = "unknown-agent",
         decisions: list[str] | None = None,
         next_steps: list[str] | None = None,
+        completed_steps: list[str] | None = None,
         files_changed: list[str] | None = None,
         current_state: str | None = None,
+        device_state: str | None = None,
+        fact_type: str = "state",
         supersedes: list[str] | None = None,
         status: str = "active",
         tier: str = "episodic",
         tags: list[str] | None = None,
         related_files: list[str] | None = None,
+        base_event_id: str | None = None,
+        now_ms: int | None = None,
     ) -> dict[str, Any]:
-        """Mem0-style ADD/UPDATE/NOOP write with provenance, current state snapshot, and locking."""
+        """Causal event-sourced ADD/UPDATE/NOOP write with partial-update preservation."""
         _ensure_tier_dirs(self.memory_dir)
         norm_id = slugify(project_id)
-        decisions = [d.strip() for d in (decisions or []) if d.strip()]
-        next_steps = [n.strip() for n in (next_steps or []) if n.strip()]
-        files_changed = [f.strip() for f in (files_changed or []) if f.strip()]
-        supersedes = [s.strip() for s in (supersedes or []) if s.strip()]
-        now = today_iso()
+        decisions_clean = [d.strip() for d in (decisions or []) if d.strip()]
+        next_clean = [n.strip() for n in (next_steps or []) if n.strip()]
+        done_clean = [c.strip() for c in (completed_steps or []) if c.strip()]
+        files_clean = [f.strip() for f in (files_changed or []) if f.strip()]
+        sup_clean = [s.strip() for s in (supersedes or []) if s.strip()]
+        tags_clean = [t.strip() for t in (tags or []) if t.strip()]
+        rel_clean = [r.strip() for r in (related_files or []) if r.strip()]
+        summary_clean = summary.strip()
+        cur_state_clean = current_state.strip() if current_state is not None else None
+        dev_state_clean = device_state.strip() if device_state is not None else None
 
         with file_lock(self.lock_path):
-            existing = self._find_by_id_or_name(norm_id)
-            if existing is None:
-                folder = self.memory_dir / TIER_DIRS.get(tier, TIER_DIRS["episodic"])
-                prefix = "Project_" if tier == "episodic" else ""
-                path = folder / safe_filename(title or norm_id, prefix=prefix)
-                meta: dict[str, Any] = {
-                    "title": title or project_id,
-                    "id": norm_id,
-                    "memory_type": tier,
-                    "scope": f"project/{norm_id}",
-                    "tags": tags or ["ai-memory", tier],
-                    "status": status,
-                    "last_updated": now,
-                    "updated_by": agent,
-                    "summary": summary.strip(),
-                    "related_files": related_files or [],
-                }
-                if supersedes:
-                    meta["supersedes"] = supersedes
-                body = self._build_initial_body(
-                    title=meta["title"],
-                    summary=summary.strip(),
-                    agent=agent,
-                    now=now,
-                    current_state=current_state,
-                    decisions=decisions,
-                    next_steps=next_steps,
-                    files_changed=files_changed,
-                    supersedes=supersedes,
-                )
-                atomic_write_text(path, dump_frontmatter(meta, body))
-                action = "ADD"
-            else:
-                path = existing
-                raw = path.read_text(encoding="utf-8")
+            loaded = self.event_log.load_all()
+            proj_events = list(loaded["by_project"].get(norm_id, []))
+            max_hlc = loaded["max_hlc"]
+            existing_path = self._find_by_id_or_name(norm_id)
+
+            # Auto-bootstrap GENESIS if note exists from v1/v2 without event stream
+            if not proj_events and existing_path is not None:
+                raw = existing_path.read_text(encoding="utf-8", errors="replace")
                 meta, body = parse_frontmatter(raw)
+                genesis = self._build_genesis_event(existing_path, meta, body, max_hlc)
+                self.event_log.append(self.device_id, genesis)
+                proj_events.append(genesis)
+                max_hlc = hlc_max([max_hlc, str(genesis["hlc"])])
+
+            is_new = len(proj_events) == 0
+            if not is_new:
+                reduced = reduce_project_events(proj_events)
                 no_substantive_change = (
-                    meta.get("summary") == summary.strip()
-                    and not decisions
-                    and not next_steps
-                    and not files_changed
-                    and not current_state
-                    and not supersedes
-                    and meta.get("status") == status
+                    reduced.get("summary") == summary_clean
+                    and not decisions_clean
+                    and not next_clean
+                    and not done_clean
+                    and not files_clean
+                    and cur_state_clean is None
+                    and dev_state_clean is None
+                    and not sup_clean
+                    and not tags_clean
+                    and not rel_clean
+                    and reduced.get("status") == status
+                    and (title is None or reduced.get("title") == title)
                 )
                 if no_substantive_change:
                     return {
                         "action": "NOOP",
-                        "id": meta.get("id", norm_id),
-                        "relative_path": str(path.relative_to(self.memory_dir)),
+                        "id": norm_id,
+                        "relative_path": str(existing_path.relative_to(self.memory_dir)) if existing_path else "",
                         "updated_by": agent,
+                        "device_id": self.device_id,
+                        "head_events": reduced.get("heads") or [],
                     }
-                meta["last_updated"] = now
-                meta["updated_by"] = agent
-                meta["status"] = status
-                meta["summary"] = summary.strip()
-                if title:
-                    meta["title"] = title
-                if tags:
-                    existing_tags = meta.get("tags", [])
-                    if not isinstance(existing_tags, list):
-                        existing_tags = [str(existing_tags)]
-                    for t in tags:
-                        if t not in existing_tags:
-                            existing_tags.append(t)
-                    meta["tags"] = existing_tags
-                if related_files:
-                    existing_rel = meta.get("related_files", [])
-                    if not isinstance(existing_rel, list):
-                        existing_rel = [str(existing_rel)]
-                    for rf in related_files:
-                        if rf not in existing_rel:
-                            existing_rel.append(rf)
-                    meta["related_files"] = existing_rel
-                if supersedes:
-                    existing_sup = meta.get("supersedes", [])
-                    if not isinstance(existing_sup, list):
-                        existing_sup = [str(existing_sup)]
-                    for sp in supersedes:
-                        if sp not in existing_sup:
-                            existing_sup.append(sp)
-                    meta["supersedes"] = existing_sup
+                parents = [base_event_id] if base_event_id else (reduced.get("heads") or [])
+                effective_max_hlc = hlc_max([max_hlc, str(reduced.get("max_hlc", ""))])
+            else:
+                parents = []
+                effective_max_hlc = max_hlc
 
-                body = self._merge_body(
-                    body=body,
-                    summary=summary.strip(),
-                    agent=agent,
-                    now=now,
-                    current_state=current_state,
-                    decisions=decisions,
-                    next_steps=next_steps,
-                    files_changed=files_changed,
-                    supersedes=supersedes,
-                )
-                atomic_write_text(path, dump_frontmatter(meta, body))
-                action = "UPDATE"
+            hlc = hlc_tick(effective_max_hlc, self.device_id, now_ms=now_ms)
+            ts = hlc_to_iso_utc(hlc)
+            eid = make_event_id(hlc, "engine", norm_id)
+            prefix = "Project_" if tier == "episodic" else ""
+            filename_hint = safe_filename(title or norm_id, prefix=prefix) if is_new else None
 
-            self.rebuild_router()
-            self.reindex()
-            return {
-                "action": action,
-                "id": meta.get("id", norm_id),
-                "path": str(path),
-                "relative_path": str(path.relative_to(self.memory_dir)),
-                "updated_by": agent,
-                "last_updated": now,
+            evt: dict[str, Any] = {
+                "v": 3,
+                "event_id": eid,
+                "hlc": hlc,
+                "ts": ts,
+                "origin": "engine",
+                "device_id": self.device_id,
+                "detected_by": None,
+                "device_role": self.device_role,
+                "agent": agent,
+                "op": "UPSERT",
+                "project_id": norm_id,
+                "parents": parents,
+                "edit_fingerprint": None,
+                "tier": tier if is_new else None,
+                "title": title if (title or is_new) else None,
+                "filename_hint": filename_hint,
+                "status": status,
+                "summary": summary_clean,
+                "current_state": cur_state_clean if cur_state_clean is not None else (summary_clean if is_new else None),
+                "device_state": dev_state_clean,
+                "device_state_target": self.device_id if dev_state_clean is not None else None,
+                "fact_type": fact_type,
+                "decisions_add": decisions_clean,
+                "supersedes": sup_clean,
+                "next_steps_add": next_clean,
+                "completed_steps": done_clean,
+                "files_changed": files_clean,
+                "tags_add": tags_clean if tags_clean else (["ai-memory", tier] if is_new else []),
+                "related_files_add": rel_clean,
             }
+            if is_new and not evt["title"]:
+                evt["title"] = title or project_id
 
-    def _build_initial_body(
+            self.event_log.append(self.device_id, evt)
+
+        self.reconcile()
+        after = self._find_by_id_or_name(norm_id)
+        after_loaded = self.event_log.load_all()
+        after_state = reduce_project_events(after_loaded["by_project"].get(norm_id, []))
+        return {
+            "action": "ADD" if is_new else "UPDATE",
+            "id": norm_id,
+            "event_id": eid,
+            "hlc": hlc,
+            "device_id": self.device_id,
+            "path": str(after) if after else "",
+            "relative_path": str(after.relative_to(self.memory_dir)) if after else "",
+            "updated_by": agent,
+            "last_updated": after_state.get("last_updated", hlc_to_date(hlc)),
+            "has_conflict": bool(after_state.get("has_conflict")),
+            "conflicts": after_state.get("conflicts") or [],
+            "head_events": after_state.get("heads") or [eid],
+        }
+
+    def resolve(
         self,
+        project_id: str,
         *,
-        title: str,
-        summary: str,
-        agent: str,
-        now: str,
-        current_state: str | None,
-        decisions: list[str],
-        next_steps: list[str],
-        files_changed: list[str],
-        supersedes: list[str],
-    ) -> str:
-        state_lines = [current_state.strip() if current_state else summary]
-        if decisions:
-            state_lines.append("")
-            state_lines.append("### Active Decisions")
-            state_lines.extend(f"- {d}" for d in decisions)
-        if next_steps:
-            state_lines.append("")
-            state_lines.append("### Next Steps")
-            state_lines.extend(f"- [ ] {n}" for n in next_steps)
+        current_state: str,
+        summary: str | None = None,
+        decisions: list[str] | None = None,
+        supersedes: list[str] | None = None,
+        next_steps: list[str] | None = None,
+        completed_steps: list[str] | None = None,
+        status: str = "active",
+        agent: str = "cli",
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """N-way octopus merge resolving all concurrent DAG heads into one global state."""
+        norm_id = slugify(project_id)
+        with file_lock(self.lock_path):
+            loaded = self.event_log.load_all()
+            proj_events = loaded["by_project"].get(norm_id, [])
+            if not proj_events:
+                raise FileNotFoundError(f"No event stream found for project: {norm_id}")
+            state = reduce_project_events(proj_events)
+            parents = state.get("heads") or []
+            hlc = hlc_tick(hlc_max([loaded["max_hlc"], state.get("max_hlc", "")]), self.device_id, now_ms=now_ms)
+            ts = hlc_to_iso_utc(hlc)
+            eid = make_event_id(hlc, "engine", norm_id)
+            evt: dict[str, Any] = {
+                "v": 3,
+                "event_id": eid,
+                "hlc": hlc,
+                "ts": ts,
+                "origin": "engine",
+                "device_id": self.device_id,
+                "detected_by": None,
+                "device_role": self.device_role,
+                "agent": agent,
+                "op": "RESOLVE",
+                "project_id": norm_id,
+                "parents": parents,
+                "edit_fingerprint": None,
+                "status": status,
+                "summary": (summary or state.get("summary") or f"Resolved {len(parents)} concurrent branches.").strip(),
+                "current_state": current_state.strip(),
+                "decisions_add": [d.strip() for d in (decisions or []) if d.strip()],
+                "supersedes": [s.strip() for s in (supersedes or []) if s.strip()],
+                "next_steps_add": [n.strip() for n in (next_steps or []) if n.strip()],
+                "completed_steps": [c.strip() for c in (completed_steps or []) if c.strip()],
+            }
+            self.event_log.append(self.device_id, evt)
 
-        log_lines = [f"### {now} (`agent:{agent}`)"]
-        log_lines.append(f"- **Summary:** {summary}")
-        if decisions:
-            log_lines.append("- **Decisions:** " + "; ".join(decisions))
-        if supersedes:
-            log_lines.append("- **Supersedes:** " + "; ".join(supersedes))
-        if files_changed:
-            log_lines.append("- **Files:** " + ", ".join(f"`{f}`" for f in files_changed))
-        if next_steps:
-            log_lines.append("- **Next:** " + "; ".join(next_steps))
+        self.reconcile()
+        after_path = self._find_by_id_or_name(norm_id)
+        return {
+            "action": "RESOLVE",
+            "id": norm_id,
+            "event_id": eid,
+            "merged_parents": parents,
+            "device_id": self.device_id,
+            "relative_path": str(after_path.relative_to(self.memory_dir)) if after_path else "",
+            "has_conflict": False,
+        }
 
-        return (
-            f"# {title}\n\n"
-            f"{CURRENT_STATE_HEADER}\n\n"
-            + "\n".join(state_lines)
-            + f"\n\n---\n\n{SESSION_LOG_HEADER}\n\n"
-            + "\n".join(log_lines)
-            + "\n"
-        )
-
-    def _merge_body(
-        self,
-        *,
-        body: str,
-        summary: str,
-        agent: str,
-        now: str,
-        current_state: str | None,
-        decisions: list[str],
-        next_steps: list[str],
-        files_changed: list[str],
-        supersedes: list[str],
-    ) -> str:
-        state_block_lines = [current_state.strip() if current_state else summary]
-        if decisions:
-            state_block_lines.append("")
-            state_block_lines.append("### Active Decisions")
-            state_block_lines.extend(f"- {d}" for d in decisions)
-        if next_steps:
-            state_block_lines.append("")
-            state_block_lines.append("### Next Steps")
-            state_block_lines.extend(f"- [ ] {n}" for n in next_steps)
-        state_block = f"{CURRENT_STATE_HEADER}\n\n" + "\n".join(state_block_lines) + "\n"
-
-        if CURRENT_STATE_HEADER in body:
-            pattern = re.compile(
-                re.escape(CURRENT_STATE_HEADER) + r".*?(?=\n---\n|\n" + re.escape(SESSION_LOG_HEADER) + r"|\Z)",
-                re.DOTALL,
-            )
-            body = pattern.sub(state_block.rstrip(), body, count=1)
-        else:
-            body = state_block + "\n---\n\n" + body.lstrip("\n")
-
-        log_entry = [f"### {now} (`agent:{agent}`)"]
-        log_entry.append(f"- **Summary:** {summary}")
-        if decisions:
-            log_entry.append("- **Decisions:** " + "; ".join(decisions))
-        if supersedes:
-            log_entry.append("- **Supersedes:** " + "; ".join(supersedes))
-        if files_changed:
-            log_entry.append("- **Files:** " + ", ".join(f"`{f}`" for f in files_changed))
-        if next_steps:
-            log_entry.append("- **Next:** " + "; ".join(next_steps))
-        entry_text = "\n".join(log_entry)
-
-        if SESSION_LOG_HEADER not in body:
-            body = body.rstrip() + f"\n\n---\n\n{SESSION_LOG_HEADER}\n\n{entry_text}\n"
-        else:
-            body = body.rstrip() + f"\n\n{entry_text}\n"
-        return body
-
-    def archive(self, identifier: str, reason: str = "completed") -> dict[str, Any]:
-        """Move a note to 05_Archive/ so the active router stays compact."""
+    def archive(self, identifier: str, reason: str = "completed", agent: str = "cli") -> dict[str, Any]:
+        """Archive a note deterministically into 05_Archive/ via causal event."""
         with file_lock(self.lock_path):
             path = self._find_by_id_or_name(identifier)
             if not path:
                 raise FileNotFoundError(f"Memory note not found: {identifier}")
-            archive_dir = self.memory_dir / TIER_DIRS["archive"]
-            archive_dir.mkdir(parents=True, exist_ok=True)
-            dst = archive_dir / path.name
-            if dst.resolve() == path.resolve():
+            if path.parent.resolve() == (self.memory_dir / TIER_DIRS["archive"]).resolve():
                 return {"action": "NOOP", "relative_path": str(path.relative_to(self.memory_dir))}
-            meta, body = parse_frontmatter(path.read_text(encoding="utf-8"))
-            meta["status"] = "archived"
-            meta["archived_at"] = today_iso()
-            meta["archive_reason"] = reason
-            atomic_write_text(dst, dump_frontmatter(meta, body))
-            path.unlink()
-            self.rebuild_router()
-            self.reindex()
+            raw = path.read_text(encoding="utf-8", errors="replace")
+            meta, body = parse_frontmatter(raw)
+            norm_id = slugify(str(meta.get("id") or path.stem))
+
+            loaded = self.event_log.load_all()
+            proj_events = list(loaded["by_project"].get(norm_id, []))
+            max_hlc = loaded["max_hlc"]
+            if not proj_events:
+                genesis = self._build_genesis_event(path, meta, body, max_hlc)
+                self.event_log.append(self.device_id, genesis)
+                proj_events.append(genesis)
+                max_hlc = hlc_max([max_hlc, str(genesis["hlc"])])
+
+            state = reduce_project_events(proj_events)
+            hlc = hlc_tick(hlc_max([max_hlc, state.get("max_hlc", "")]), self.device_id)
+            eid = make_event_id(hlc, "engine", norm_id)
+            evt: dict[str, Any] = {
+                "v": 3,
+                "event_id": eid,
+                "hlc": hlc,
+                "ts": hlc_to_iso_utc(hlc),
+                "origin": "engine",
+                "device_id": self.device_id,
+                "detected_by": None,
+                "device_role": self.device_role,
+                "agent": agent,
+                "op": "ARCHIVE",
+                "project_id": norm_id,
+                "parents": state.get("heads") or [],
+                "edit_fingerprint": None,
+                "status": "archived",
+                "summary": state.get("summary") or str(meta.get("summary") or ""),
+                "archive_reason": reason,
+            }
+            self.event_log.append(self.device_id, evt)
+
+        self.reconcile()
+        dst = self._find_by_id_or_name(norm_id)
+        return {
+            "action": "ARCHIVE",
+            "id": norm_id,
+            "event_id": eid,
+            "relative_path": str(dst.relative_to(self.memory_dir)) if dst else "",
+        }
+
+    def migrate(self, dry_run: bool = False) -> dict[str, Any]:
+        """Non-destructively wrap managed slots and emit GENESIS events for existing notes."""
+        _ensure_tier_dirs(self.memory_dir)
+        loaded = self.event_log.load_all()
+        by_project = loaded["by_project"]
+        max_hlc = loaded["max_hlc"]
+        to_migrate: list[dict[str, Any]] = []
+        skipped: list[str] = []
+
+        for path in self.iter_notes(include_archive=False):
+            if path.resolve() == self.router_path.resolve():
+                continue
+            rel = str(path.relative_to(self.memory_dir))
+            raw = path.read_text(encoding="utf-8", errors="replace")
+            meta, body = parse_frontmatter(raw)
+            if not meta:
+                skipped.append(f"{rel} (no frontmatter)")
+                continue
+            pid = slugify(str(meta.get("id") or path.stem))
+            if pid in by_project:
+                skipped.append(f"{rel} (already event-backed)")
+                continue
+            prefix, middle, legacy_hist = _extract_legacy_sections(body)[0], _extract_legacy_sections(body)[2], _extract_legacy_sections(body)[3]
+            to_migrate.append(
+                {
+                    "id": pid,
+                    "relative_path": rel,
+                    "preserves_middle_chars": len(middle),
+                    "preserves_legacy_history_chars": len(legacy_hist),
+                    "prefix_chars": len(prefix),
+                    "_path": path,
+                    "_meta": meta,
+                    "_body": body,
+                }
+            )
+
+        if dry_run:
             return {
-                "action": "ARCHIVE",
-                "id": meta.get("id", path.stem),
-                "relative_path": str(dst.relative_to(self.memory_dir)),
+                "dry_run": True,
+                "would_migrate": [
+                    {k: v for k, v in item.items() if not k.startswith("_")} for item in to_migrate
+                ],
+                "skipped": skipped,
             }
 
+        with file_lock(self.lock_path):
+            migrated_ids: list[str] = []
+            for item in to_migrate:
+                genesis = self._build_genesis_event(item["_path"], item["_meta"], item["_body"], max_hlc)
+                self.event_log.append(self.device_id, genesis)
+                max_hlc = hlc_max([max_hlc, str(genesis["hlc"])])
+                migrated_ids.append(item["id"])
+
+        reconciled = self.reconcile()
+        return {
+            "dry_run": False,
+            "migrated": migrated_ids,
+            "skipped": skipped,
+            "reconcile": reconciled,
+        }
+
     def rebuild_router(self) -> Path:
-        """Regenerate 00_MEMORY_ROUTER.md deterministically from YAML frontmatter."""
+        with file_lock(self.lock_path):
+            self._rebuild_router_unlocked()
+        return self.router_path
+
+    def _rebuild_router_unlocked(
+        self,
+        loaded: dict[str, Any] | None = None,
+        sync_conflicts: list[str] | None = None,
+    ) -> bool:
+        """Regenerate 00_MEMORY_ROUTER.md deterministically from frontmatter + event HLC dates."""
+        data = loaded if loaded is not None else self.event_log.load_all()
+        by_project = data["by_project"]
+        conflict_ids: list[str] = []
+        date_candidates: list[str] = []
+        if data.get("max_hlc"):
+            d = hlc_to_date(str(data["max_hlc"]))
+            if d:
+                date_candidates.append(d)
+
         groups: dict[str, list[tuple[Path, dict[str, Any]]]] = {
             "profile": [],
             "episodic": [],
@@ -718,7 +1811,21 @@ class MemoryStore:
                 continue
             rel = path.relative_to(self.memory_dir)
             top = rel.parts[0] if len(rel.parts) > 1 else ""
-            meta, _ = parse_frontmatter(path.read_text(encoding="utf-8"))
+            meta, _ = parse_frontmatter(path.read_text(encoding="utf-8", errors="replace"))
+            pid = slugify(str(meta.get("id") or path.stem))
+            if pid in by_project:
+                st = reduce_project_events(by_project[pid])
+                if st.get("has_conflict"):
+                    meta["status"] = "conflict"
+                    conflict_ids.append(pid)
+                if st.get("last_updated"):
+                    meta["last_updated"] = st["last_updated"]
+                    date_candidates.append(st["last_updated"])
+                meta["updated_by"] = st.get("updated_by", meta.get("updated_by", "-"))
+                meta["updated_device"] = st.get("updated_device", "-")
+            elif meta.get("last_updated"):
+                date_candidates.append(str(meta["last_updated"]))
+
             if top == TIER_DIRS["profile"]:
                 groups["profile"].append((path, meta))
             elif top == TIER_DIRS["episodic"]:
@@ -730,16 +1837,23 @@ class MemoryStore:
             elif top == TIER_DIRS["archive"]:
                 groups["archive"].append((path, meta))
 
+        router_date = max(date_candidates) if date_candidates else today_iso()
+        sc_list = sync_conflicts if sync_conflicts is not None else [
+            str(p.relative_to(self.memory_dir)) for p in self._find_sync_conflicts()
+        ]
+
         def row(path: Path, meta: dict[str, Any]) -> str:
             rel = path.relative_to(self.memory_dir).as_posix()
             item_id = str(meta.get("id", path.stem))
             status = str(meta.get("status", "active"))
             by = str(meta.get("updated_by", "-"))
+            dev = str(meta.get("updated_device", ""))
             updated = str(meta.get("last_updated", "-"))
+            prov = f"{updated} (`{by}`" + (f" @ `{dev}`" if dev and dev != "-" else "") + ")"
             summary = str(meta.get("summary", "")).replace("|", "\\|").replace("\n", " ")
             if len(summary) > 110:
                 summary = summary[:107] + "..."
-            return f"| `[[{path.stem}]]` (`{rel}`) | `{item_id}` | {status} | {updated} (`{by}`) | {summary} |"
+            return f"| `[[{path.stem}]]` (`{rel}`) | `{item_id}` | {status} | {prov} | {summary} |"
 
         lines = [
             "---",
@@ -747,21 +1861,41 @@ class MemoryStore:
             'id: "memory-router"',
             'memory_type: "router"',
             'scope: "global"',
-            f"last_updated: {today_iso()}",
+            f"last_updated: {router_date}",
             'status: "active"',
-            f'active_projects: {len(groups["episodic"])}',
-            f'archived_notes: {len(groups["archive"])}',
+            f"active_projects: {len(groups['episodic'])}",
+            f"archived_notes: {len(groups['archive'])}",
+            f"unresolved_conflicts: {len(conflict_ids)}",
             "---",
             "",
-            "# AI Memory Router (Multi-Agent Hub)",
+            "# AI Memory Router (Multi-Agent Hub v3.0)",
             "",
             "> **Agent Rule:** Read this compact router first. Load only the specific note relevant to your task.",
-            "> Prefer the MCP tools (`memory_search`, `memory_read`, `memory_save`) or CLI (`obsidian-mem`).",
-            "",
-            "## 1. User Profile",
-            "| Note | ID | Status | Updated | Summary |",
-            "| :--- | :--- | :--- | :--- | :--- |",
+            "> Prefer the MCP tools (`memory_search`, `memory_read`, `memory_save`, `memory_resolve`) or CLI (`obsidian-mem`).",
         ]
+        if conflict_ids:
+            lines.extend(
+                [
+                    "",
+                    f"> [!WARNING] **UNRESOLVED MULTI-DEVICE CONFLICT:** {', '.join(f'`{c}`' for c in sorted(conflict_ids))} — resolve before assuming state.",
+                ]
+            )
+        if sc_list:
+            lines.extend(
+                [
+                    "",
+                    f"> [!WARNING] **QUARANTINED SYNC-CONFLICT FILES:** {', '.join(f'`{s}`' for s in sc_list)}",
+                ]
+            )
+
+        lines.extend(
+            [
+                "",
+                "## 1. User Profile",
+                "| Note | ID | Status | Updated | Summary |",
+                "| :--- | :--- | :--- | :--- | :--- |",
+            ]
+        )
         lines.extend(row(p, m) for p, m in groups["profile"])
         if not groups["profile"]:
             lines.append("| *(none)* | - | - | - | - |")
@@ -811,8 +1945,7 @@ class MemoryStore:
                 ]
             )
 
-        atomic_write_text(self.router_path, "\n".join(lines) + "\n")
-        return self.router_path
+        return write_if_changed(self.router_path, "\n".join(lines) + "\n")
 
     def doctor(self) -> dict[str, Any]:
         issues: list[str] = []
@@ -822,6 +1955,21 @@ class MemoryStore:
             issues.append(f"Memory directory missing: {self.memory_dir}")
         if not self.router_path.exists():
             issues.append(f"Router missing: {self.router_path}")
+
+        loaded = self.event_log.load_all()
+        for cl in loaded["corrupt_lines"]:
+            issues.append(f"Corrupt JSONL line in {cl['path']}:{cl['line_no']} ({cl['error']})")
+
+        unresolved_conflicts: list[str] = []
+        for pid, evts in sorted(loaded["by_project"].items()):
+            st = reduce_project_events(evts)
+            if st.get("has_conflict"):
+                unresolved_conflicts.append(pid)
+                issues.append(f"Unresolved multi-device conflict in '{pid}' ({len(st['conflicts'])} branches)")
+
+        sync_conflicts = [str(p.relative_to(self.memory_dir)) for p in self._find_sync_conflicts()]
+        for sc in sync_conflicts:
+            issues.append(f"Quarantined sync-conflict file requires review: {sc}")
 
         seen_ids: dict[str, str] = {}
         windows_paths: list[str] = []
@@ -844,7 +1992,11 @@ class MemoryStore:
             "ok": not issues,
             "vault_path": str(self.vault_path),
             "memory_dir": str(self.memory_dir),
+            "device_identity": self.identity,
             "issues": issues,
+            "unresolved_conflicts": unresolved_conflicts,
+            "sync_conflicts": sync_conflicts,
+            "corrupt_event_lines": loaded["corrupt_lines"],
             "missing_frontmatter": missing_frontmatter,
             "hardcoded_windows_paths": windows_paths,
         }
