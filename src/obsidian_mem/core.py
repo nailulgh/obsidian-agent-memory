@@ -880,12 +880,13 @@ class MemoryStore:
                         legacy_history = hist_inner.split(V3_LOG_MARKER, 1)[0].strip()
                     else:
                         legacy_history = hist_inner.strip()
-                    # Strip separator right before history block if auto-generated
+                    # Strip leading/trailing auto-generated separators around middle prose
+                    middle = re.sub(r"^(?:---[ \t]*\n*)+", lambda _: "", middle).strip()
                     middle = re.sub(r"(?:\n|\A)---[ \t]*$", lambda _: "", middle).strip()
                     if after_hist:
                         middle = (middle + "\n\n" + after_hist).strip() if middle else after_hist
                     return prefix, middle, legacy_history
-            middle = after_state.strip()
+            middle = re.sub(r"^(?:---[ \t]*\n*)+", lambda _: "", after_state.strip()).strip()
             return prefix, middle, ""
 
         prefix, _, middle, legacy_history = _extract_legacy_sections(existing_body)
@@ -932,7 +933,9 @@ class MemoryStore:
             parts.append(f"# {state['title']}")
         parts.append(state_slot)
         if middle.strip():
-            parts.append("---\n\n" + middle.strip())
+            clean_middle = re.sub(r"^(?:---[ \t]*\n*)+", lambda _: "", middle.strip()).strip()
+            if clean_middle:
+                parts.append("---\n\n" + clean_middle)
         # Include HISTORY slot if there are v3 log entries or existing legacy history
         if state.get("event_log_entries") or legacy_history.strip() or HISTORY_BEGIN in existing_body:
             hist_slot = _render_history_slot(state, legacy_history)
@@ -965,11 +968,14 @@ class MemoryStore:
         if disk_sha == proj["state_sha"]:
             return None
 
-        # Guard against Syncthing lag where peer .md arrived before peer .jsonl
+        # Guard against Syncthing lag where a peer's engine-rendered .md arrived
+        # (either before its .jsonl, or carrying a different known head set from our last render)
         heads_match = HEADS_MARKER_RE.search(disk_slot)
         if heads_match:
             disk_heads = [h.strip() for h in heads_match.group(1).split(",") if h.strip()]
             if any(h not in loaded_event_ids for h in disk_heads):
+                return None
+            if sorted(disk_heads) != sorted(proj["head_ids"]):
                 return None
 
         # Compute expected target slot SHA; if it already matches reduced state, no human edit occurred

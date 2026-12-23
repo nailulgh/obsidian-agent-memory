@@ -604,6 +604,66 @@ class TestMultiDeviceV3(unittest.TestCase):
             self.assertIn("runtime_context", payload)
             self.assertTrue(len(payload["results"]) >= 1)
 
+    def test_reconcile_idempotent_with_middle_prose_no_duplicate_hr(self) -> None:
+        self.store_a.save(
+            project_id="project-hr",
+            title="Project HR",
+            summary="Idempotency check.",
+            agent="antigravity",
+            current_state="Active state.",
+        )
+        np = self.store_a.memory_dir / "02_Projects_Episodic" / "Project_HR.md"
+        txt = np.read_text(encoding="utf-8")
+        txt = txt.replace(STATE_END, STATE_END + "\n\n---\n\n## Custom Section\nPreserved verbatim.\n", 1)
+        np.write_text(txt, encoding="utf-8")
+        self.store_a.reconcile()
+        snap1 = np.read_text(encoding="utf-8")
+        rec2 = self.store_a.reconcile()
+        snap2 = np.read_text(encoding="utf-8")
+        self.assertEqual(snap1, snap2)
+        self.assertEqual(rec2["updated_files"], [])
+        self.assertEqual(snap2.count("\n---\n\n---\n"), 0)
+
+    def test_peer_engine_md_never_triggers_fake_human_edit(self) -> None:
+        t0 = 1_766_500_000_000
+        self.store_a.save(
+            project_id="project-peer-md",
+            title="Project Peer MD",
+            summary="Base.",
+            agent="antigravity",
+            current_state="Base global state.",
+            now_ms=t0,
+        )
+        _sync_events(self.store_a.memory_dir, self.store_b.memory_dir, only_device="axioo-hype7")
+        self.store_b.reconcile()
+
+        # Both update concurrently while offline (disjoint: A sets global, B sets device_state)
+        self.store_a.save(
+            project_id="project-peer-md",
+            summary="A upgrades global.",
+            agent="antigravity",
+            current_state="Upgraded global state v3.",
+            now_ms=t0 + 1000,
+        )
+        self.store_b.save(
+            project_id="project-peer-md",
+            summary="B sets device state.",
+            agent="hermes",
+            device_state="ThinkPad local state.",
+            now_ms=t0 + 2000,
+        )
+        # Simulate Syncthing overwriting A's .md with B's engine-rendered .md AND delivering B's jsonl
+        note_a = self.store_a.memory_dir / "02_Projects_Episodic" / "Project_Peer_MD.md"
+        note_b = self.store_b.memory_dir / "02_Projects_Episodic" / "Project_Peer_MD.md"
+        shutil.copy2(note_b, note_a)
+        _sync_events(self.store_b.memory_dir, self.store_a.memory_dir, only_device="thinkpad-server")
+
+        rec_a = self.store_a.reconcile()
+        self.assertEqual(rec_a["promoted_human_edits"], [])
+        self.assertFalse(self.store_a.read("project-peer-md")["has_conflict"])
+        self.assertIn("Upgraded global state v3.", self.store_a.read("project-peer-md")["body"])
+        self.assertIn("ThinkPad local state.", self.store_a.read("project-peer-md")["body"])
+
 
 class TestAdapters(unittest.TestCase):
     def setUp(self) -> None:
