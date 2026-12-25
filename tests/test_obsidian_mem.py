@@ -1095,8 +1095,247 @@ class TestV31GatewaySecurityScale(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_audit_wikilinks_resolves_attachments_aliases_and_ignores_code(self) -> None:
+        doc_attach = self.vault / "Docs" / "Report_Final.docx"
+        doc_attach.parent.mkdir(parents=True, exist_ok=True)
+        doc_attach.write_bytes(b"fake-docx")
+        canvas_attach = self.vault / "Boards" / "Map.canvas"
+        canvas_attach.parent.mkdir(parents=True, exist_ok=True)
+        canvas_attach.write_text("{}", encoding="utf-8")
+
+        target_note = self.vault / "Notes" / "Real_Target.md"
+        target_note.parent.mkdir(parents=True, exist_ok=True)
+        target_note.write_text(
+            "---\nid: real-target\naliases:\n  - My Alias\n  - Second Name\n---\n\nHello.\n",
+            encoding="utf-8",
+        )
+
+        arch_note = self.store.memory_dir / "05_Archive" / "Old_Archived.md"
+        arch_note.parent.mkdir(parents=True, exist_ok=True)
+        arch_note.write_text(
+            "---\nid: old-archived\nstatus: archived\n---\n\nOld link [[Missing_In_Archive]].\n",
+            encoding="utf-8",
+        )
+
+        active_note = self.store.memory_dir / "02_Projects_Episodic" / "Project_Links.md"
+        active_note.parent.mkdir(parents=True, exist_ok=True)
+        active_note.write_text(
+            "\n".join(
+                [
+                    "---",
+                    "id: project-links",
+                    "title: Project Links",
+                    "tier: episodic",
+                    "status: active",
+                    "---",
+                    "Valid md [[Real_Target]], with alias [[Real_Target|Shown]], heading [[Real_Target#Section]].",
+                    "Frontmatter alias [[My Alias]] and [[Second Name]].",
+                    "Table pipe [[Real_Target\\|Table Label]] and attachment [[Report_Final.docx]] and ![[Map.canvas]].",
+                    "Relative [[00_MEMORY_ROUTER.md]] and placeholder [[...]] and [[#LocalHeading]].",
+                    "Inline code `[[Inline_Fake]]` should be ignored.",
+                    "```markdown",
+                    "[[Fenced_Fake]]",
+                    "```",
+                    "Truly missing [[Missing_One]] on line 15.",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        dead_active = self.store.audit_wikilinks(include_archive=False)
+        self.assertEqual(len(dead_active), 1)
+        self.assertEqual(dead_active[0]["target"], "Missing_One")
+        self.assertEqual(dead_active[0]["line"], 15)
+        self.assertEqual(dead_active[0]["file"], "02_Projects_Episodic/Project_Links.md")
+
+        dead_all = self.store.audit_wikilinks(include_archive=True)
+        targets_all = {d["target"] for d in dead_all}
+        self.assertEqual(targets_all, {"Missing_One", "Missing_In_Archive"})
+
+        doc = self.store.doctor(include_archive=False)
+        self.assertTrue(doc["ok"])
+        self.assertEqual(doc["issues"], [])
+        self.assertEqual(len(doc["dead_wikilinks"]), 1)
+
+    def test_voice_drafts_isolated_from_router_and_fts(self) -> None:
+        draft_file = self.store.drafts_dir / "2026-12-26_mem-secret-idea.md"
+        draft_file.parent.mkdir(parents=True, exist_ok=True)
+        draft_file.write_text(
+            "---\nid: draft-isolated-01\nstatus: draft\nkind: idea\nsource: voice-draft\n---\n\n"
+            "## Verbatim Transcript\nUnreviewed quantumfluxbanana draft text.\n",
+            encoding="utf-8",
+        )
+        note_names = [p.name for p in self.store.iter_notes(include_archive=True)]
+        self.assertNotIn(draft_file.name, note_names)
+        self.store.reconcile()
+        self.assertNotIn("draft-isolated-01", self.store.read_router())
+        self.assertEqual(self.store.search("quantumfluxbanana"), [])
+        self.assertEqual(self.store.doctor()["pending_voice_drafts"], 1)
+
+    def test_voice_ingest_prefix_filter_redaction_idempotency_and_promote(self) -> None:
+        import os
+        from obsidian_mem.voice import ingest_voice_directory
+
+        inbox = self.vault / "Rekaman_Suara"
+        inbox.mkdir(parents=True, exist_ok=True)
+        old_ts = 1_700_000_000.0
+        for name, data in (
+            ("mem-idea.m4a", b"fake-m4a-idea"),
+            ("meet-sync.opus", b"fake-opus-meeting"),
+            ("#kkn_01.opus", b"should-be-ignored"),
+        ):
+            p = inbox / name
+            p.write_bytes(data)
+            os.utime(p, (old_ts, old_ts))
+
+        calls: list[str] = []
+
+        def fake_transcriber(audio_path: Path, kind: str, prompt: str) -> tuple[str, float, str]:
+            calls.append(f"{audio_path.name}:{kind}")
+            if kind == "idea":
+                return ("Use WAL mode. Token ghp_1234567890abcdefghijklmnopqrstuvwx99", 12.5, "mock-turbo")
+            return ("Meeting agreed to ship v3.2 next week.", 605.0, "mock-turbo")
+
+        res1 = ingest_voice_directory(self.store, inbox, min_age_seconds=1.0, transcriber=fake_transcriber)
+        self.assertEqual(res1["processed"], 2)
+        self.assertEqual(res1["errors"], [])
+        self.assertEqual(sorted(calls), ["meet-sync.opus:meeting", "mem-idea.m4a:idea"])
+
+        drafts = self.store.list_drafts()
+        self.assertEqual(len(drafts), 2)
+        idea_draft = next(d for d in drafts if d["kind"] == "idea")
+        self.assertGreaterEqual(idea_draft["secrets_redacted"], 1)
+        self.assertNotIn("ghp_1234567890", idea_draft["transcript"])
+
+        # Second run must skip both already-ingested files by SHA-256
+        calls.clear()
+        res2 = ingest_voice_directory(self.store, inbox, min_age_seconds=1.0, transcriber=fake_transcriber)
+        self.assertEqual(res2["processed"], 0)
+        self.assertEqual(calls, [])
+
+        # Promote idea draft -> source=user & archived to _drafts/_processed/
+        prom = self.store.promote_draft(
+            idea_draft["draft_id"],
+            project_id="voice-proj",
+            decisions=["Adopt WAL mode"],
+            agent="voice-test",
+        )
+        self.assertTrue(prom["promoted"])
+        self.assertTrue(prom["archived_draft"].startswith("_drafts/_processed/"))
+        note = self.store.read("voice-proj")
+        self.assertIn("Adopt WAL mode", note["body"])
+        self.assertEqual(len(self.store.list_drafts()), 1)
+
+        # Path traversal protection on delete_draft
+        with self.assertRaises(ValueError):
+            self.store.delete_draft("../00_MEMORY_ROUTER")
+
+    def test_http_gateway_voice_upload_and_drafts_api(self) -> None:
+        import threading
+        import urllib.error
+        import urllib.request
+        from obsidian_mem.http_server import MAX_VOICE_UPLOAD_BYTES, MemoryGatewayServer
+
+        inbox = self.vault / "Voice_Inbox"
+        draft_file = self.store.drafts_dir / "2026-12-26_mem-gw.md"
+        draft_file.parent.mkdir(parents=True, exist_ok=True)
+        draft_file.write_text(
+            "---\nid: draft-gw-01\nstatus: draft\nkind: idea\nsource: voice-draft\n"
+            "audio_file: mem-gw.m4a\nduration_sec: 8.0\nstt_backend: mock\nstt_model: mock-v1\n"
+            "created_at: 2026-12-26T00:00:00Z\n---\n\n## Verbatim Transcript\nGateway voice note.\n",
+            encoding="utf-8",
+        )
+
+        srv = MemoryGatewayServer(
+            ("127.0.0.1", 0),
+            self.store,
+            read_token="r-tok",
+            write_token="w-tok",
+            voice_dir=inbox,
+        )
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            def _req(path: str, method: str = "GET", token: str = "w-tok", data: bytes | None = None, headers: dict[str, str] | None = None):
+                hdrs = {"Authorization": f"Bearer {token}"}
+                if headers:
+                    hdrs.update(headers)
+                req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method=method, headers=hdrs)
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        return r.status, json.loads(r.read().decode("utf-8"))
+                except urllib.error.HTTPError as e:
+                    with e:
+                        return e.code, json.loads(e.read().decode("utf-8"))
+
+            st, spec = _req("/openapi.json", token="r-tok")
+            self.assertEqual(st, 200)
+            self.assertIn("/v1/voice/upload", spec["paths"])
+            self.assertIn("/v1/drafts", spec["paths"])
+            self.assertIn("/v1/drafts/promote", spec["paths"])
+
+            # READ token blocked from upload
+            st, _ = _req("/v1/voice/upload?filename=test.m4a&kind=idea", method="POST", token="r-tok", data=b"abc")
+            self.assertEqual(st, 403)
+
+            # Unsupported extension rejected
+            st, _ = _req("/v1/voice/upload?filename=bad.exe&kind=idea", method="POST", token="w-tok", data=b"abc")
+            self.assertEqual(st, 400)
+
+            # Oversized Content-Length rejected cleanly
+            st, _ = _req(
+                "/v1/voice/upload?filename=big.m4a&kind=idea",
+                method="POST",
+                token="w-tok",
+                data=b"x",
+                headers={"Content-Length": str(MAX_VOICE_UPLOAD_BYTES + 1)},
+            )
+            self.assertEqual(st, 413)
+
+            # Valid upload creates mem-note.m4a
+            st, up = _req("/v1/voice/upload?filename=note.m4a&kind=idea", method="POST", token="w-tok", data=b"audio-bytes-123")
+            self.assertEqual(st, 200)
+            self.assertTrue(up["saved"])
+            self.assertEqual(up["filename"], "mem-note.m4a")
+            self.assertTrue((inbox / "mem-note.m4a").is_file())
+
+            # List & promote draft
+            st, dl = _req("/v1/drafts", token="r-tok")
+            self.assertEqual(st, 200)
+            self.assertEqual(dl["count"], 1)
+
+            st, pr = _req(
+                "/v1/drafts/promote",
+                method="POST",
+                token="w-tok",
+                data=json.dumps({"draft_id": "draft-gw-01", "project_id": "gw-voice"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Client-Device": "phone-ui"},
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(pr["promoted"])
+
+            # Delete draft via API (after creating another)
+            d2 = self.store.drafts_dir / "2026-12-26_mem-del.md"
+            d2.write_text("---\nid: draft-del-01\nstatus: draft\n---\n\nTemp\n", encoding="utf-8")
+            st, del_res = _req("/v1/drafts/draft-del-01", method="DELETE", token="w-tok")
+            self.assertEqual(st, 200)
+            self.assertTrue(del_res["deleted"])
+
+            # /ui contains Voice Drafts & zero external CDN links
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/ui", timeout=5) as r:
+                html = r.read().decode("utf-8")
+                self.assertIn("Resolve UI", html)
+                self.assertIn("Voice Drafts", html)
+                self.assertNotIn("https://cdn.", html)
+                self.assertNotIn("http://cdn.", html)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
     def test_open_source_repo_has_no_personal_leaks(self) -> None:
-        forbidden = ("100.117.93.92", "7901274296", "/mnt/adata", "/home/nail")
+        forbidden = ("100.117.93.92", "7901274296", "/mnt/adata", "/home/nail", "axioo-hype7", "thinkpad-server")
         for py in (REPO_ROOT / "src" / "obsidian_mem").glob("*.py"):
             txt = py.read_text(encoding="utf-8")
             for token in forbidden:

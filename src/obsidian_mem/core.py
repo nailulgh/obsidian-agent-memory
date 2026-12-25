@@ -59,6 +59,8 @@ TIER_DIRS = {
 CACHE_DIR = Path.home() / ".cache" / "obsidian-agent-memory"
 INDEX_FILE = CACHE_DIR / "index.sqlite3"
 QUARANTINE_DIRNAME = ".quarantine_resolved"
+DRAFTS_DIRNAME = "_drafts"
+DRAFTS_PROCESSED_DIRNAME = "_processed"
 
 CURRENT_STATE_HEADER = "## Current State & Active Decisions"
 DEVICE_STATES_HEADER = "## Device States"
@@ -699,7 +701,7 @@ class MemoryStore:
         if not self.memory_dir.is_dir():
             return []
         notes: list[Path] = []
-        skip_tops = {"templates", EVENTS_DIRNAME, QUARANTINE_DIRNAME}
+        skip_tops = {"templates", EVENTS_DIRNAME, QUARANTINE_DIRNAME, DRAFTS_DIRNAME}
         for path in sorted(self.memory_dir.rglob("*.md")):
             rel = path.relative_to(self.memory_dir)
             if rel.parts[0] in skip_tops:
@@ -715,7 +717,7 @@ class MemoryStore:
         if not self.memory_dir.is_dir():
             return []
         found: list[Path] = []
-        skip_tops = {"templates", EVENTS_DIRNAME, QUARANTINE_DIRNAME}
+        skip_tops = {"templates", EVENTS_DIRNAME, QUARANTINE_DIRNAME, DRAFTS_DIRNAME}
         for path in sorted(self.memory_dir.rglob(f"*{CONFLICT_FILENAME_TOKEN}*.md")):
             rel = path.relative_to(self.memory_dir)
             if rel.parts[0] in skip_tops:
@@ -806,6 +808,25 @@ class MemoryStore:
             CREATE TABLE IF NOT EXISTS sync_watermarks (
                 vault_key TEXT PRIMARY KEY,
                 fingerprint TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS voice_ingests (
+                vault_key TEXT NOT NULL,
+                audio_sha256 TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                audio_path TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                duration_sec REAL,
+                stt_backend TEXT,
+                stt_model TEXT,
+                draft_rel_path TEXT,
+                status TEXT NOT NULL,
+                error TEXT,
+                processed_at TEXT NOT NULL,
+                PRIMARY KEY (vault_key, audio_sha256)
             )
             """
         )
@@ -2310,7 +2331,267 @@ class MemoryStore:
 
         return write_if_changed(self.router_path, "\n".join(lines) + "\n")
 
-    def doctor(self) -> dict[str, Any]:
+    @property
+    def drafts_dir(self) -> Path:
+        return self.memory_dir / DRAFTS_DIRNAME
+
+    def _resolve_draft_path(self, draft_id: str) -> Path:
+        clean = str(draft_id or "").strip()
+        if not clean or "/" in clean or "\\" in clean or ".." in clean or "\x00" in clean:
+            raise ValueError(f"Invalid draft identifier: {draft_id!r}")
+        if not self.drafts_dir.is_dir():
+            raise FileNotFoundError(f"Draft not found: {draft_id}")
+        drafts_root = self.drafts_dir.resolve()
+        candidates = [clean]
+        if not clean.lower().endswith(".md"):
+            candidates.append(f"{clean}.md")
+        for name in candidates:
+            cand = (self.drafts_dir / name).resolve()
+            if cand.parent == drafts_root and cand.is_file():
+                return cand
+        for path in sorted(self.drafts_dir.glob("*.md")):
+            if CONFLICT_FILENAME_TOKEN in path.name:
+                continue
+            raw = path.read_text(encoding="utf-8", errors="replace")
+            meta, _ = parse_frontmatter(raw)
+            if str(meta.get("id", "")).strip() == clean or path.stem == clean:
+                resolved = path.resolve()
+                if resolved.parent == drafts_root:
+                    return resolved
+        raise FileNotFoundError(f"Draft not found: {draft_id}")
+
+    @staticmethod
+    def _extract_draft_transcript(body: str) -> str:
+        marker = "## Verbatim Transcript"
+        idx = body.find(marker)
+        if idx != -1:
+            return body[idx + len(marker) :].strip()
+        return body.strip()
+
+    @staticmethod
+    def _draft_dict_from_path(path: Path, memory_dir: Path) -> dict[str, Any]:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        meta, body = parse_frontmatter(raw)
+        transcript = MemoryStore._extract_draft_transcript(body)
+        preview = " ".join(line.strip() for line in transcript.splitlines() if line.strip() and not line.strip().startswith("#"))[:220]
+        return {
+            "draft_id": str(meta.get("id") or path.stem),
+            "filename": path.name,
+            "rel_path": path.relative_to(memory_dir).as_posix(),
+            "status": str(meta.get("status", "draft")),
+            "kind": str(meta.get("kind", "idea")),
+            "audio_file": str(meta.get("audio_file", "")),
+            "audio_sha256": str(meta.get("audio_sha256", "")),
+            "duration_sec": float(meta.get("duration_sec") or 0.0),
+            "stt_backend": str(meta.get("stt_backend", "")),
+            "stt_model": str(meta.get("stt_model", "")),
+            "created_at": str(meta.get("created_at", "")),
+            "secrets_redacted": int(meta.get("secrets_redacted") or 0),
+            "preview": preview,
+            "body": body,
+            "transcript": transcript,
+            "metadata": meta,
+        }
+
+    def list_drafts(self, include_processed: bool = False) -> list[dict[str, Any]]:
+        if not self.drafts_dir.is_dir():
+            return []
+        paths: list[Path] = [
+            p for p in self.drafts_dir.glob("*.md")
+            if p.is_file() and CONFLICT_FILENAME_TOKEN not in p.name
+        ]
+        if include_processed:
+            proc_dir = self.drafts_dir / DRAFTS_PROCESSED_DIRNAME
+            if proc_dir.is_dir():
+                paths.extend(
+                    p for p in proc_dir.glob("*.md")
+                    if p.is_file() and CONFLICT_FILENAME_TOKEN not in p.name
+                )
+        items = [self._draft_dict_from_path(p, self.memory_dir) for p in paths]
+        items.sort(key=lambda d: (d.get("created_at", ""), d.get("filename", "")), reverse=True)
+        return items
+
+    def read_draft(self, draft_id: str) -> dict[str, Any]:
+        path = self._resolve_draft_path(draft_id)
+        return self._draft_dict_from_path(path, self.memory_dir)
+
+    def delete_draft(self, draft_id: str) -> dict[str, Any]:
+        path = self._resolve_draft_path(draft_id)
+        rel = path.relative_to(self.memory_dir).as_posix()
+        path.unlink()
+        return {"deleted": True, "draft_id": draft_id, "rel_path": rel}
+
+    def promote_draft(
+        self,
+        draft_id: str,
+        *,
+        project_id: str,
+        summary: str | None = None,
+        current_state: str | None = None,
+        device_state: str | None = None,
+        decisions: list[str] | None = None,
+        next_steps: list[str] | None = None,
+        title: str | None = None,
+        tier: str = "episodic",
+        edited_text: str | None = None,
+        agent: str = "voice-promote",
+        client_device: str | None = None,
+        via_gateway: str | None = None,
+    ) -> dict[str, Any]:
+        path = self._resolve_draft_path(draft_id)
+        draft = self._draft_dict_from_path(path, self.memory_dir)
+        raw_text = (edited_text if edited_text is not None else draft["transcript"]).strip()
+        if summary and summary.strip():
+            final_summary = summary.strip()
+        else:
+            lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            joined = " ".join(lines) if lines else f"Promoted voice draft ({draft['audio_file'] or draft['draft_id']})."
+            final_summary = joined[:280] + ("..." if len(joined) > 280 else "")
+
+        save_res = self.save(
+            project_id=project_id,
+            title=title,
+            summary=final_summary,
+            agent=agent,
+            source="user",
+            current_state=current_state,
+            device_state=device_state,
+            decisions=decisions,
+            next_steps=next_steps,
+            tier=tier,
+            client_device=client_device,
+            via_gateway=via_gateway,
+        )
+
+        meta = dict(draft["metadata"])
+        meta["status"] = "promoted"
+        meta["promoted_to"] = project_id
+        meta["promoted_at"] = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        body_out = draft["body"]
+        if edited_text is not None and edited_text.strip():
+            body_out = body_out.rstrip() + "\n\n## Reviewed Text (Promoted)\n" + edited_text.strip() + "\n"
+        proc_dir = self.drafts_dir / DRAFTS_PROCESSED_DIRNAME
+        proc_dir.mkdir(parents=True, exist_ok=True)
+        dest = proc_dir / path.name
+        if dest.exists():
+            stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            dest = proc_dir / f"{path.stem}_{stamp}.md"
+        atomic_write_text(dest, dump_frontmatter(meta, body_out))
+        path.unlink()
+
+        return {
+            "promoted": True,
+            "draft_id": draft["draft_id"],
+            "archived_draft": dest.relative_to(self.memory_dir).as_posix(),
+            "save_result": save_res,
+        }
+
+    def audit_wikilinks(self, include_archive: bool = False) -> list[dict[str, Any]]:
+        """Detect unresolved [[wikilinks]] in memory notes without raising false positives."""
+        skip_dirs = {
+            ".git",
+            ".obsidian",
+            ".stversions",
+            ".trash",
+            ".stfolder",
+            QUARANTINE_DIRNAME,
+            EVENTS_DIRNAME,
+            DRAFTS_DIRNAME,
+        }
+        targets: set[str] = set()
+        mem_resolved = self.memory_dir.resolve()
+        vault_resolved = self.vault_path.resolve()
+
+        if self.vault_path.is_dir():
+            for root, dirnames, filenames in os.walk(self.vault_path):
+                dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+                root_path = Path(root)
+                for fname in filenames:
+                    if CONFLICT_FILENAME_TOKEN in fname or ".syncthing." in fname:
+                        continue
+                    fpath = root_path / fname
+                    f_resolved = fpath.resolve()
+                    try:
+                        rel_v = f_resolved.relative_to(vault_resolved).as_posix()
+                    except ValueError:
+                        continue
+                    targets.add(rel_v.lower())
+                    targets.add(fname.lower())
+                    if fpath.suffix.lower() == ".md":
+                        targets.add(rel_v[:-3].lower())
+                        targets.add(fpath.stem.lower())
+                    if f_resolved.is_relative_to(mem_resolved):
+                        rel_m = f_resolved.relative_to(mem_resolved).as_posix()
+                        targets.add(rel_m.lower())
+                        if fpath.suffix.lower() == ".md":
+                            targets.add(rel_m[:-3].lower())
+                    if fpath.suffix.lower() == ".md":
+                        try:
+                            head_txt = fpath.read_text(encoding="utf-8", errors="replace")
+                        except OSError:
+                            continue
+                        meta, _ = parse_frontmatter(head_txt)
+                        for akey in ("aliases", "alias"):
+                            aval = meta.get(akey)
+                            if isinstance(aval, list):
+                                for item in aval:
+                                    s = str(item).strip().lower()
+                                    if s:
+                                        targets.add(s)
+                            elif isinstance(aval, str) and aval.strip():
+                                targets.add(aval.strip().lower())
+
+        dead: list[dict[str, Any]] = []
+        inline_code_re = re.compile(r"`[^`\n]*`")
+        wikilink_re = re.compile(r"!?\[\[([^\]\n]+)\]\]")
+
+        for note in self.iter_notes(include_archive=include_archive):
+            rel = note.relative_to(self.memory_dir).as_posix()
+            raw = note.read_text(encoding="utf-8", errors="replace")
+            in_fence = False
+            fence_char = ""
+            for line_no, line in enumerate(raw.splitlines(), start=1):
+                stripped = line.lstrip()
+                if stripped.startswith("```") or stripped.startswith("~~~"):
+                    marker = stripped[:3]
+                    if not in_fence:
+                        in_fence = True
+                        fence_char = marker[0]
+                    elif marker[0] == fence_char:
+                        in_fence = False
+                        fence_char = ""
+                    continue
+                if in_fence:
+                    continue
+                clean_line = inline_code_re.sub("", line)
+                for match in wikilink_re.finditer(clean_line):
+                    inner = match.group(1).replace("\\|", "|")
+                    target = inner.split("|", 1)[0].split("#", 1)[0].strip()
+                    while target.startswith("./") or target.startswith("/"):
+                        target = target[2:] if target.startswith("./") else target[1:]
+                    target = target.strip()
+                    if not target:
+                        continue
+                    if "..." in target:
+                        continue
+                    if target.startswith("<") and target.endswith(">"):
+                        continue
+                    low = target.lower()
+                    if low.startswith("http://") or low.startswith("https://"):
+                        continue
+                    alt = low[:-3] if low.endswith(".md") else low
+                    if low not in targets and alt not in targets:
+                        dead.append(
+                            {
+                                "file": rel,
+                                "line": line_no,
+                                "target": target,
+                                "raw": match.group(0),
+                            }
+                        )
+        return dead
+
+    def doctor(self, include_archive: bool = False) -> dict[str, Any]:
         issues: list[str] = []
         if not self.vault_path.is_dir():
             issues.append(f"Vault directory missing: {self.vault_path}")
@@ -2351,6 +2632,9 @@ class MemoryStore:
             if re.search(r"[A-Za-z]:\\\\Users\\\\", raw) or re.search(r"[A-Za-z]:\\Users\\", raw):
                 windows_paths.append(rel)
 
+        dead_wikilinks = self.audit_wikilinks(include_archive=include_archive)
+        pending_voice_drafts = len(self.list_drafts())
+
         return {
             "ok": not issues,
             "vault_path": str(self.vault_path),
@@ -2362,4 +2646,6 @@ class MemoryStore:
             "corrupt_event_lines": loaded["corrupt_lines"],
             "missing_frontmatter": missing_frontmatter,
             "hardcoded_windows_paths": windows_paths,
+            "dead_wikilinks": dead_wikilinks,
+            "pending_voice_drafts": pending_voice_drafts,
         }

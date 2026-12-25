@@ -1,4 +1,4 @@
-# Obsidian Agent Memory (v3.1)
+# Obsidian Agent Memory (v3.2)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+ Stdlib](https://img.shields.io/badge/Python-3.10%2B%20Zero--Deps-blue.svg)](src/obsidian_mem)
@@ -10,7 +10,7 @@
 
 ---
 
-## Key Features (v3.1)
+## Key Features (v3.2)
 
 | Capability | How It Works |
 | :--- | :--- |
@@ -21,7 +21,9 @@
 | **Anti-poisoning trust gate** | `source`: `user` / `human-obsidian` / `tool` / `external` (`web`) — untrusted external notes cannot supersede active decisions or overwrite global truth, and carry lower BM25 weight (`0.6x`) |
 | **Pre-write secret redaction** | Automatically scrubs PEM keys, AWS/GitHub/OpenAI/Google/Telegram tokens, and Bearer tokens before writing to JSONL or Markdown |
 | **Incremental FTS5 & compaction** | `memory_meta` diff indexing skips unchanged notes; `obsidian-mem compact` gzips old shards belonging strictly to the local device |
-| **Zero-dependency HTTP/MCP/OpenAPI gateway** | `obsidian-mem serve-http` exposes `POST /mcp`, `GET /openapi.json` (Open WebUI ready), `/v1/*`, and `/ui` with CIDR allowlist, dual-scope `READ`/`WRITE` Bearer auth, 256 KB body cap, and `archive` disabled over HTTP by default |
+| **Voice-to-draft pipeline (`_drafts/`)** | `obsidian-mem ingest-voice` transcribes `mem-*` (ideas) & `meet-*` (meetings) via pluggable `whisper-cpp` (+ Silero VAD + dynamic router prompt) or OpenAI-compatible STT with silence chunking and `redact_secrets()`, isolated from router/FTS5 until promoted (`POST /v1/drafts/promote` or `/ui`) |
+| **Dead wikilinks audit** | `obsidian-mem doctor` reports unresolved `[[wikilinks]]` across active notes as advisory warnings (resolving attachments & YAML `aliases`, ignoring code blocks/placeholders, `--include-archive` opt-in) |
+| **Zero-dependency HTTP/MCP/OpenAPI gateway** | `obsidian-mem serve-http` exposes `POST /mcp`, `GET /openapi.json` (Open WebUI ready), `/v1/*`, streaming `POST /v1/voice/upload`, `/v1/drafts*`, and `/ui` with CIDR allowlist, dual-scope `READ`/`WRITE` Bearer auth, and `archive` disabled over HTTP by default |
 
 ---
 
@@ -64,7 +66,10 @@ obsidian-mem read project-alpha --with-context                   # Note + head_e
 obsidian-mem save --project-id project-alpha --agent codex --source user --summary "Adopted WAL" --decision "Use WAL mode"
 obsidian-mem resolve project-alpha --current-state "Merged authoritative state"
 obsidian-mem compact --older-than-months 12 --dry-run            # Preview single-writer shard compaction
-obsidian-mem doctor
+obsidian-mem ingest-voice --voice-dir ./Rekaman_Suara --dry-run  # Preview mem-/meet- audio files to transcribe
+obsidian-mem drafts                                              # List isolated voice drafts pending review
+obsidian-mem promote-draft <draft-id> --project-id project-alpha # Promote reviewed draft as source=user
+obsidian-mem doctor [--include-archive]                          # Health check + advisory dead wikilinks audit
 ```
 
 ---

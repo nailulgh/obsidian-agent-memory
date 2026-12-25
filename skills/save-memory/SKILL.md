@@ -1,10 +1,10 @@
 ---
 name: save-memory
 description: >-
-  Save or consolidate session progress, global decisions, device-local state, and next steps into the shared Obsidian agent memory vault (v3.1) with secret redaction, trust/source tiers, HLC ordering, and bi-temporal supersedes.
+  Save or consolidate session progress, global decisions, device-local state, and next steps into the shared Obsidian agent memory vault (v3.2) with secret redaction, trust/source tiers, HLC ordering, and bi-temporal supersedes.
 ---
 
-# Save Memory (`/save-memory`, v3.1)
+# Save Memory (`/save-memory`, v3.2)
 
 Use this skill whenever the user runs `/save-memory`, says "simpan memori", or asks to save session context for other AI agents or devices.
 
@@ -25,5 +25,6 @@ Use this skill whenever the user runs `/save-memory`, says "simpan memori", or a
    - **MCP tool:** call `memory_save(...)`
    - **CLI fallback:** run `obsidian-mem save --project-id <id> --agent <agent> --source <user|tool|external> --summary "..." [--device-state "..."] ...`
    - **Resolve multi-device conflicts:** use `memory_resolve(...)` or `obsidian-mem resolve <project-id> --current-state "..."`.
+   - **Promote voice drafts:** use `obsidian-mem promote-draft <draft-id> --project-id <id>` (or the `/ui` Voice Drafts tab).
    - Never edit `_events/` or `00_MEMORY_ROUTER.md` manually.
 4. **Confirm Concisely:** Report `action`, `source`, `device_id`, `event_id`, `secrets_redacted`, note path, and `has_conflict`.

@@ -1,4 +1,4 @@
-"""Unified CLI for obsidian-agent-memory v3.0 (Causal Bi-Temporal Multi-Device)."""
+"""Unified CLI for obsidian-agent-memory v3.2 (Causal Bi-Temporal Multi-Device + Voice Drafts)."""
 
 from __future__ import annotations
 
@@ -276,7 +276,68 @@ def cmd_serve_http(args: argparse.Namespace) -> int:
         allow_cidrs=cidrs,
         allow_archive=args.allow_http_archive,
         allow_insecure_no_auth=args.insecure_no_auth,
+        voice_dir=args.voice_dir,
     )
+
+
+def cmd_ingest_voice(args: argparse.Namespace) -> int:
+    from .voice import ingest_voice_directory
+
+    store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
+    voice_dir = Path(args.voice_dir).expanduser() if args.voice_dir else (store.vault_path / "Rekaman_Suara")
+    prefixes = tuple(p.strip() for p in args.prefixes.split(",") if p.strip())
+    res = ingest_voice_directory(
+        store,
+        voice_dir,
+        prefixes=prefixes,
+        backend=args.backend,
+        whisper_bin=args.whisper_bin,
+        whisper_model=args.whisper_model,
+        vad_model=args.vad_model,
+        api_url=args.api_url,
+        api_model=args.api_model,
+        language=args.language,
+        threads=args.threads,
+        chunk_minutes=args.chunk_minutes,
+        min_age_seconds=args.min_age,
+        summarize_ollama_url=args.summarize_ollama_url,
+        summarize_ollama_model=args.summarize_ollama_model,
+        force=args.force,
+        dry_run=args.dry_run,
+    )
+    _emit(res, as_json=True)
+    return 0 if not res["errors"] else 1
+
+
+def cmd_drafts(args: argparse.Namespace) -> int:
+    store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
+    items = store.list_drafts(include_processed=args.include_processed)
+    if args.json:
+        _emit({"drafts": items, "count": len(items)}, as_json=True)
+    elif not items:
+        print("No voice drafts found.")
+    else:
+        for d in items:
+            print(f"- {d['draft_id']} [{d['status']}/{d['kind']}] {d['audio_file']} ({d['duration_sec']}s)")
+    return 0
+
+
+def cmd_promote_draft(args: argparse.Namespace) -> int:
+    store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
+    res = store.promote_draft(
+        args.draft_id,
+        project_id=args.project_id,
+        summary=args.summary,
+        current_state=args.current_state,
+        device_state=args.device_state,
+        decisions=args.decision or None,
+        next_steps=args.next_step or None,
+        title=args.title,
+        tier=args.tier,
+        agent=args.agent,
+    )
+    _emit(res, as_json=True)
+    return 0
 
 
 def cmd_archive(args: argparse.Namespace) -> int:
@@ -288,7 +349,7 @@ def cmd_archive(args: argparse.Namespace) -> int:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
-    report = store.doctor()
+    report = store.doctor(include_archive=args.include_archive)
     report["detected_agents"] = detect_agents()
     report["version"] = __version__
     _emit(report, as_json=True)
@@ -310,7 +371,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.set_defaults(func=cmd_init)
 
     p_dev = sub.add_parser("device", help="View or configure this host's hardware-bound device identity.")
-    p_dev.add_argument("--set-id", help="Set canonical device slug (e.g. axioo-hype7, thinkpad-server).")
+    p_dev.add_argument("--set-id", help="Set canonical device slug (e.g. laptop-work, home-server).")
     p_dev.add_argument("--set-role", help="Set device role (e.g. workstation-daily, homelab-server-24x7).")
     p_dev.set_defaults(func=cmd_device)
 
@@ -404,7 +465,45 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--allow-cidr", action="append", default=[], help="Allowed client CIDR (defaults to loopback + Tailscale + private Docker).")
     p_srv.add_argument("--allow-http-archive", action="store_true", help="Allow memory_archive over HTTP (disabled by default).")
     p_srv.add_argument("--insecure-no-auth", action="store_true", help="Disable Bearer token requirement (testing only).")
+    p_srv.add_argument("--voice-dir", help="Audio inbox directory for /v1/voice/upload (defaults to <vault>/Rekaman_Suara).")
     p_srv.set_defaults(func=cmd_serve_http)
+
+    p_iv = sub.add_parser("ingest-voice", help="Transcribe matching audio recordings into isolated _drafts/ notes.")
+    p_iv.add_argument("--voice-dir", help="Audio inbox directory (defaults to <vault>/Rekaman_Suara).")
+    p_iv.add_argument("--prefixes", default="mem-,meet-", help="Comma-separated allowed filename prefixes.")
+    p_iv.add_argument("--backend", choices=["whisper-cpp", "openai-api"], default="whisper-cpp")
+    p_iv.add_argument("--whisper-bin", help="Path to whisper-cli binary.")
+    p_iv.add_argument("--whisper-model", help="Path to GGML Whisper model file.")
+    p_iv.add_argument("--vad-model", help="Path to GGML Silero VAD model file.")
+    p_iv.add_argument("--api-url", help="OpenAI-compatible /v1/audio/transcriptions URL.")
+    p_iv.add_argument("--api-model", default="whisper-1")
+    p_iv.add_argument("--language", default="id")
+    p_iv.add_argument("--threads", type=int, default=6)
+    p_iv.add_argument("--chunk-minutes", type=int, default=10)
+    p_iv.add_argument("--min-age", type=float, default=5.0)
+    p_iv.add_argument("--summarize-ollama-url", help="Optional Ollama base URL for opt-in draft analysis.")
+    p_iv.add_argument("--summarize-ollama-model", help="Optional Ollama model name (keep_alive=0).")
+    p_iv.add_argument("--force", action="store_true", help="Re-transcribe even if SHA-256 already processed.")
+    p_iv.add_argument("--dry-run", action="store_true")
+    p_iv.set_defaults(func=cmd_ingest_voice)
+
+    p_dr = sub.add_parser("drafts", help="List isolated voice drafts pending review.")
+    p_dr.add_argument("--include-processed", action="store_true")
+    p_dr.add_argument("--json", action="store_true")
+    p_dr.set_defaults(func=cmd_drafts)
+
+    p_pd = sub.add_parser("promote-draft", help="Promote a reviewed voice draft into active memory (source=user).")
+    p_pd.add_argument("draft_id")
+    p_pd.add_argument("--project-id", required=True)
+    p_pd.add_argument("--summary")
+    p_pd.add_argument("--current-state")
+    p_pd.add_argument("--device-state")
+    p_pd.add_argument("--decision", action="append", default=[])
+    p_pd.add_argument("--next-step", action="append", default=[])
+    p_pd.add_argument("--title")
+    p_pd.add_argument("--tier", choices=["profile", "episodic", "semantic", "procedural"], default="episodic")
+    p_pd.add_argument("--agent", default="voice-promote")
+    p_pd.set_defaults(func=cmd_promote_draft)
 
     p_arch = sub.add_parser("archive", help="Archive a note into 05_Archive/ via causal event.")
     p_arch.add_argument("identifier")
@@ -412,7 +511,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_arch.add_argument("--agent", default="cli")
     p_arch.set_defaults(func=cmd_archive)
 
-    p_doc = sub.add_parser("doctor", help="Validate vault health, conflicts, JSONL integrity, and paths.")
+    p_doc = sub.add_parser("doctor", help="Validate vault health, conflicts, JSONL integrity, wikilinks, and paths.")
+    p_doc.add_argument("--include-archive", action="store_true", help="Also audit wikilinks inside 05_Archive/.")
     p_doc.set_defaults(func=cmd_doctor)
 
     p_mcp = sub.add_parser("mcp", help="Run the zero-dependency MCP server over stdio.")
