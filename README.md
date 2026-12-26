@@ -21,7 +21,7 @@
 | **Anti-poisoning trust gate** | `source`: `user` / `human-obsidian` / `tool` / `external` (`web`) — untrusted external notes cannot supersede active decisions or overwrite global truth, and carry lower BM25 weight (`0.6x`) |
 | **Pre-write secret redaction** | Automatically scrubs PEM keys, AWS/GitHub/OpenAI/Google/Telegram tokens, and Bearer tokens before writing to JSONL or Markdown |
 | **Incremental FTS5 & compaction** | `memory_meta` diff indexing skips unchanged notes; `obsidian-mem compact` gzips old shards belonging strictly to the local device |
-| **Voice-to-draft pipeline (`_drafts/`)** | `obsidian-mem ingest-voice` transcribes `mem-*` (ideas) & `meet-*` (meetings) via pluggable `whisper-cpp` (+ Silero VAD + dynamic router prompt) or OpenAI-compatible STT with silence chunking and `redact_secrets()`, isolated from router/FTS5 until promoted (`POST /v1/drafts/promote` or `/ui`) |
+| **Voice-to-draft & Tactiq transcript pipeline (`_drafts/`)** | `obsidian-mem ingest-transcript` ingests Tactiq/plain `.txt`/`.md` transcripts instantaneously (speaker labels, timestamps, participants, content-hash safe naming, complementary audio gap detection); `obsidian-mem ingest-voice` transcribes `mem-*`/`meet-*` audio (or targeted `--file --start-sec --end-sec --attach-to-draft` slices) via pluggable `whisper-cpp` (+ Silero VAD + dynamic router prompt) or OpenAI-compatible STT with `redact_secrets()`, isolated until promoted |
 | **Dead wikilinks audit** | `obsidian-mem doctor` reports unresolved `[[wikilinks]]` across active notes as advisory warnings (resolving attachments & YAML `aliases`, ignoring code blocks/placeholders, `--include-archive` opt-in) |
 | **Zero-dependency HTTP/MCP/OpenAPI gateway** | `obsidian-mem serve-http` exposes `POST /mcp`, `GET /openapi.json` (Open WebUI ready), `/v1/*`, streaming `POST /v1/voice/upload`, `/v1/drafts*`, and `/ui` with CIDR allowlist, dual-scope `READ`/`WRITE` Bearer auth, and `archive` disabled over HTTP by default |
 
@@ -67,6 +67,8 @@ obsidian-mem save --project-id project-alpha --agent codex --source user --summa
 obsidian-mem resolve project-alpha --current-state "Merged authoritative state"
 obsidian-mem compact --older-than-months 12 --dry-run            # Preview single-writer shard compaction
 obsidian-mem ingest-voice --voice-dir ./Rekaman_Suara --dry-run  # Preview mem-/meet- audio files to transcribe
+obsidian-mem ingest-transcript --transcript-dir ./Transkrip --voice-dir ./Rekaman_Suara  # Instant Tactiq/text ingest + gap check
+obsidian-mem ingest-voice --file ./Rekaman_Suara/meet.m4a --start-sec 00:00 --end-sec 26:00 --attach-to-draft <draft-id>  # Complement gap slice
 obsidian-mem drafts                                              # List isolated voice drafts pending review
 obsidian-mem promote-draft <draft-id> --project-id project-alpha # Promote reviewed draft as source=user
 obsidian-mem doctor [--include-archive]                          # Health check + advisory dead wikilinks audit

@@ -429,8 +429,14 @@ async function loadDrafts() {
       const card = document.createElement('div');
       card.className = 'card';
       const head = document.createElement('div');
-      head.innerHTML = '<h3><code>' + esc(dr.draft_id) + '</code> <span class="meta">[' + esc(dr.kind) + ']</span></h3>'
-        + '<div class="meta">Audio: <code>' + esc(dr.audio_file) + '</code> · ' + esc(dr.duration_sec) + 's · Model: ' + esc(dr.stt_model || dr.stt_backend) + (dr.secrets_redacted ? ' · Secrets redacted: ' + esc(dr.secrets_redacted) : '') + '</div>';
+      const pCount = (dr.participants || []).length;
+      const gapSec = Number(dr.estimated_gap_sec || 0);
+      const gapHint = (dr.complementary_audio && gapSec > 60)
+        ? '<div class="meta warn">Complementary audio: <code>' + esc(dr.complementary_audio) + '</code> (~' + Math.round(gapSec / 60) + ' min gap)</div>'
+        : '';
+      head.innerHTML = '<h3><code>' + esc(dr.draft_id) + '</code> <span class="meta">[' + esc(dr.kind) + ' · ' + esc(dr.source || 'voice-draft') + ']</span></h3>'
+        + '<div class="meta">Source: <code>' + esc(dr.audio_file) + '</code> · ' + esc(dr.duration_sec) + 's' + (pCount ? ' · ' + pCount + ' participants' : '') + ' · Model: ' + esc(dr.stt_model || dr.stt_backend) + (dr.secrets_redacted ? ' · Secrets redacted: ' + esc(dr.secrets_redacted) : '') + '</div>'
+        + gapHint;
       const lTxt = document.createElement('label'); lTxt.textContent = 'Transcript / edited text:';
       const ta = document.createElement('textarea'); ta.value = dr.transcript || '';
       const lPid = document.createElement('label'); lPid.textContent = 'Target project_id:';

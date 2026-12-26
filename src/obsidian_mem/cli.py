@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -281,9 +282,29 @@ def cmd_serve_http(args: argparse.Namespace) -> int:
 
 
 def cmd_ingest_voice(args: argparse.Namespace) -> int:
-    from .voice import ingest_voice_directory
+    from .voice import ingest_single_audio_complement, ingest_voice_directory, parse_time_spec
 
     store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
+    if args.file:
+        res = ingest_single_audio_complement(
+            store,
+            args.file,
+            attach_to_draft=args.attach_to_draft,
+            start_sec=parse_time_spec(args.start_sec),
+            end_sec=parse_time_spec(args.end_sec),
+            backend=args.backend,
+            whisper_bin=args.whisper_bin,
+            whisper_model=args.whisper_model,
+            vad_model=args.vad_model,
+            api_url=args.api_url,
+            api_model=args.api_model,
+            language=args.language,
+            threads=args.threads,
+            chunk_minutes=args.chunk_minutes,
+        )
+        _emit(res, as_json=True)
+        return 0
+
     voice_dir = Path(args.voice_dir).expanduser() if args.voice_dir else (store.vault_path / "Rekaman_Suara")
     prefixes = tuple(p.strip() for p in args.prefixes.split(",") if p.strip())
     res = ingest_voice_directory(
@@ -302,6 +323,36 @@ def cmd_ingest_voice(args: argparse.Namespace) -> int:
         min_age_seconds=args.min_age,
         summarize_ollama_url=args.summarize_ollama_url,
         summarize_ollama_model=args.summarize_ollama_model,
+        force=args.force,
+        dry_run=args.dry_run,
+    )
+    _emit(res, as_json=True)
+    return 0 if not res["errors"] else 1
+
+
+def cmd_ingest_transcript(args: argparse.Namespace) -> int:
+    from .voice import ingest_transcript_directory
+
+    store = MemoryStore(vault_path=args.vault, memory_subdir=args.memory_dir)
+    if args.transcript_dir:
+        tdir = Path(args.transcript_dir).expanduser()
+    elif os.environ.get("OBSIDIAN_MEM_TRANSCRIPT_DIR"):
+        tdir = Path(os.environ["OBSIDIAN_MEM_TRANSCRIPT_DIR"]).expanduser()
+    else:
+        tdir = store.vault_path / "Transkrip"
+    if args.voice_dir:
+        vdir: Path | None = Path(args.voice_dir).expanduser()
+    elif os.environ.get("OBSIDIAN_MEM_VOICE_DIR"):
+        vdir = Path(os.environ["OBSIDIAN_MEM_VOICE_DIR"]).expanduser()
+    else:
+        vdir = None
+    prefixes = tuple(p.strip() for p in args.prefixes.split(",") if p.strip())
+    res = ingest_transcript_directory(
+        store,
+        tdir,
+        prefixes=prefixes,
+        voice_dir=vdir,
+        min_age_seconds=args.min_age,
         force=args.force,
         dry_run=args.dry_run,
     )
@@ -468,8 +519,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--voice-dir", help="Audio inbox directory for /v1/voice/upload (defaults to <vault>/Rekaman_Suara).")
     p_srv.set_defaults(func=cmd_serve_http)
 
-    p_iv = sub.add_parser("ingest-voice", help="Transcribe matching audio recordings into isolated _drafts/ notes.")
+    p_iv = sub.add_parser("ingest-voice", help="Transcribe matching audio recordings (or a slice) into isolated _drafts/ notes.")
     p_iv.add_argument("--voice-dir", help="Audio inbox directory (defaults to <vault>/Rekaman_Suara).")
+    p_iv.add_argument("--file", help="Single audio file to transcribe (bypasses prefix filter).")
+    p_iv.add_argument("--start-sec", help="Optional slice start (seconds, MM:SS, or HH:MM:SS) for --file.")
+    p_iv.add_argument("--end-sec", help="Optional slice end (seconds, MM:SS, or HH:MM:SS) for --file.")
+    p_iv.add_argument("--attach-to-draft", help="Append --file transcript complement onto an existing draft_id.")
     p_iv.add_argument("--prefixes", default="mem-,meet-", help="Comma-separated allowed filename prefixes.")
     p_iv.add_argument("--backend", choices=["whisper-cpp", "openai-api"], default="whisper-cpp")
     p_iv.add_argument("--whisper-bin", help="Path to whisper-cli binary.")
@@ -486,6 +541,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_iv.add_argument("--force", action="store_true", help="Re-transcribe even if SHA-256 already processed.")
     p_iv.add_argument("--dry-run", action="store_true")
     p_iv.set_defaults(func=cmd_ingest_voice)
+
+    p_it = sub.add_parser("ingest-transcript", help="Ingest Tactiq or plain-text meeting transcripts (.txt/.md) into _drafts/.")
+    p_it.add_argument("--transcript-dir", help="Transcript inbox directory (defaults to OBSIDIAN_MEM_TRANSCRIPT_DIR or <vault>/Transkrip).")
+    p_it.add_argument("--voice-dir", help="Optional audio directory for complementary recording gap detection.")
+    p_it.add_argument("--prefixes", default="", help="Optional comma-separated allowed filename prefixes.")
+    p_it.add_argument("--min-age", type=float, default=5.0)
+    p_it.add_argument("--force", action="store_true", help="Re-ingest even if SHA-256 already processed.")
+    p_it.add_argument("--dry-run", action="store_true")
+    p_it.set_defaults(func=cmd_ingest_transcript)
 
     p_dr = sub.add_parser("drafts", help="List isolated voice drafts pending review.")
     p_dr.add_argument("--include-processed", action="store_true")

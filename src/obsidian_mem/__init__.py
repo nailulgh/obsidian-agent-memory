@@ -1,6 +1,6 @@
 """Universal Multi-Agent Obsidian Memory engine (v3.2, zero external dependencies)."""
 
-__version__ = "3.2.0"
+__version__ = "3.2.1"
 APP_NAME = "obsidian-agent-memory"
 MANAGED_BEGIN = "<!-- BEGIN OBSIDIAN-AGENT-MEMORY -->"
 MANAGED_END = "<!-- END OBSIDIAN-AGENT-MEMORY -->"

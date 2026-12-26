@@ -1334,6 +1334,132 @@ class TestV31GatewaySecurityScale(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_parse_time_spec_formats(self) -> None:
+        from obsidian_mem.voice import format_timecode, parse_time_spec
+
+        self.assertIsNone(parse_time_spec(None))
+        self.assertEqual(parse_time_spec(90), 90.0)
+        self.assertEqual(parse_time_spec("12:30"), 750.0)
+        self.assertEqual(parse_time_spec("01:10:07"), 4207.0)
+        self.assertEqual(format_timecode(4207.0), "01:10:07")
+        self.assertEqual(format_timecode(750.0), "12:30")
+        with self.assertRaises(ValueError):
+            parse_time_spec("1:2:3:4")
+        with self.assertRaises(ValueError):
+            parse_time_spec("-5")
+
+    def test_ingest_tactiq_transcript_gap_detection_and_audio_complement(self) -> None:
+        from unittest.mock import patch
+        from obsidian_mem.voice import ingest_single_audio_complement, ingest_transcript_directory
+
+        tdir = self.vault / "Transkrip_Tactiq"
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / ".directory").write_text("[Desktop Entry]\n", encoding="utf-8")
+
+        tactiq_file = tdir / "Meeting Transcription.txt"
+        tactiq_file.write_text(
+            "\n".join(
+                [
+                    "# Meeting Transcription",
+                    "",
+                    "  Meeting started: Dec 25, 2026, 8:15 PM",
+                    "  Duration: 70 minutes",
+                    "  Participants: Alice, Bob",
+                    "",
+                    "  [View original transcript](https://app.tactiq.io/example)",
+                    "",
+                    "  ## Transcript",
+                    "",
+                    "  00:00 Alice: Welcome everyone.",
+                    "00:15 Bob: Do not leak ghp_1234567890abcdefghijklmnopqrstuvwx99.",
+                    "01:10:00 Alice: Wrapping up now.",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        vdir = self.vault / "Rekaman_Suara"
+        vdir.mkdir(parents=True, exist_ok=True)
+        audio_match = vdir / "proj-meet-25-12-2026.m4a"
+        audio_match.write_bytes(b"fake-audio-bytes")
+
+        with patch("obsidian_mem.voice.probe_duration_sec", return_value=5800.0):
+            res1 = ingest_transcript_directory(
+                self.store, tdir, voice_dir=vdir, min_age_seconds=0.0
+            )
+        self.assertEqual(res1["processed"], 1)
+        self.assertEqual(res1["errors"], [])
+        self.assertTrue(any(s["file"] == ".directory" for s in res1["skipped"]))
+
+        drafts = self.store.list_drafts()
+        self.assertEqual(len(drafts), 1)
+        d = drafts[0]
+        self.assertEqual(d["kind"], "meeting-tactiq")
+        self.assertEqual(d["source"], "tactiq-draft")
+        self.assertEqual(d["participants"], ["Alice", "Bob"])
+        self.assertEqual(d["duration_sec"], 4200.0)
+        self.assertGreaterEqual(d["secrets_redacted"], 1)
+        self.assertNotIn("ghp_1234567890", d["transcript"])
+        self.assertTrue(d["filename"].startswith("2026-12-25_"))
+        self.assertEqual(d["complementary_audio"], "proj-meet-25-12-2026.m4a")
+        self.assertEqual(d["estimated_gap_sec"], 1600.0)
+
+        # Isolated from router and active FTS5 search
+        self.store.reconcile()
+        self.assertNotIn(d["draft_id"], self.store.read_router())
+        self.assertEqual(self.store.search("Wrapping up now"), [])
+
+        # Idempotent re-run skips unchanged file
+        with patch("obsidian_mem.voice.probe_duration_sec", return_value=5800.0):
+            res2 = ingest_transcript_directory(
+                self.store, tdir, voice_dir=vdir, min_age_seconds=0.0
+            )
+        self.assertEqual(res2["processed"], 0)
+
+        # Updating same filename creates a SECOND non-overwriting draft (content hash suffix)
+        tactiq_file.write_text(
+            "# Meeting Transcription\n\nMeeting started: Dec 26, 2026, 9:00 AM\nDuration: 30 minutes\n"
+            "Participants: Alice\n\n## Transcript\n\n00:00 Alice: Second meeting.\n",
+            encoding="utf-8",
+        )
+        res3 = ingest_transcript_directory(self.store, tdir, min_age_seconds=0.0)
+        self.assertEqual(res3["processed"], 1)
+        self.assertEqual(len(self.store.list_drafts()), 2)
+
+        # Attach audio complement slice onto the first Tactiq draft
+        seen_prompts: list[str] = []
+
+        def fake_slice_stt(audio_path: Path, kind: str, prompt: str) -> tuple[str, float, str]:
+            seen_prompts.append(prompt)
+            return ("Extra opening context from audio slice.", 900.0, "mock-turbo")
+
+        comp = ingest_single_audio_complement(
+            self.store,
+            audio_match,
+            attach_to_draft=d["draft_id"],
+            start_sec=0.0,
+            end_sec=900.0,
+            transcriber=fake_slice_stt,
+        )
+        self.assertTrue(comp["attached"])
+        self.assertIn("Alice", seen_prompts[0])
+        self.assertIn("Bob", seen_prompts[0])
+        updated = self.store.read_draft(d["draft_id"])
+        self.assertIn("Welcome everyone.", updated["body"])
+        self.assertIn("## Audio Complement Transcript (00:00-15:00 from proj-meet-25-12-2026.m4a)", updated["body"])
+        self.assertIn("Extra opening context from audio slice.", updated["body"])
+        self.assertEqual(len(self.store.list_drafts()), 2)
+
+        prom = self.store.promote_draft(
+            d["draft_id"],
+            project_id="meeting-unified",
+            summary="Unified meeting from Tactiq + audio slice.",
+            decisions=["Ship v3.2.1"],
+        )
+        self.assertTrue(prom["promoted"])
+        self.assertIn("Ship v3.2.1", self.store.read("meeting-unified")["body"])
+
     def test_open_source_repo_has_no_personal_leaks(self) -> None:
         forbidden = ("100.117.93.92", "7901274296", "/mnt/adata", "/home/nail", "axioo-hype7", "thinkpad-server")
         for py in (REPO_ROOT / "src" / "obsidian_mem").glob("*.py"):
